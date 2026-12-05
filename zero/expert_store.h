@@ -595,7 +595,10 @@ struct ExpertStore {
     uint64_t records = 0, bytes = 0, batches = 0, multi_batches = 0, parallel_batches = 0;
     double ms = 0, multi_ms = 0;
   };
-  static int verification_pread_qd() {
+  // (ARC_XPREAD_QD=2 or 4: a batch of more than one record read on threads of its own. Linux's AsyncFile starts each
+  //  read with a blocking pread, so this is the only form that keeps more than one record in flight. A verify pass
+  //  and a prompt chunk's misses both use it; the split-verification gate asks for 2)
+  static int pread_qd() {
 #ifdef __linux__
     static const int qd = [] {
       const char* value = getenv("ARC_XPREAD_QD");

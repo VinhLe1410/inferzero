@@ -516,7 +516,12 @@
       demand = &xdemand_[phase];
     }
     const double join_before = demand ? xc_->wait_ms : 0;
-    xc_->ensure(L.il, ids.data(), ids.size(), T > 8, gemm, demand ? &demand->file : nullptr, xverify_pread_qd_);
+    // (a prompt chunk's misses use the same parallel reads as a verify pass: Linux's AsyncFile starts each read with a
+    //  blocking pread, so otherwise its whole prompt reads one record at a time. Inkling's loop prefetches a layer of
+    //  the other parity, which may still read on the caller's slots; it keeps the one-at-a-time form)
+    const int read_qd = xverify_pread_qd_ ? xverify_pread_qd_
+                                          : (T > 8 && !hp.inkling ? ExpertStore::pread_qd() : 0);
+    xc_->ensure(L.il, ids.data(), ids.size(), T > 8, gemm, demand ? &demand->file : nullptr, read_qd);
     const double ens_ms = hms(h1);
     if (demand) {
       ++demand->layers;
