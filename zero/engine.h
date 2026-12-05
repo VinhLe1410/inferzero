@@ -1012,6 +1012,9 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
     if (!pp_last()) pp_out_->assign((size_t)n * hp.hce(), 0.0f);  // (a stage before the last: its rows, not logits)
     if (pos + n > ctx) throw std::runtime_error("context overflow");
     if (has_mtp) flush_mtp_pending();
+    struct DemandPrefill { bool* flag; ~DemandPrefill() { if (flag) *flag = false; } } demand_prefill{
+        xc_ && n > 1 && xdemand_on() ? &xdemand_prefill_ : nullptr};
+    if (demand_prefill.flag) *demand_prefill.flag = true;
     if (hp.ple_layer >= 0) ple_refresh();  // (read back only when the host's pair may be stale, ple_known_)
     struct DflCommit { Engine& e; int p0; ~DflCommit() { if (e.dfl_) e.dfl_commit_prompt(p0); } } dfl_commit{*this, pos};
     if (dfl_) dfl_window(pos, n);

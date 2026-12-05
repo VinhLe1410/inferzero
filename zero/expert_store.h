@@ -253,6 +253,16 @@ struct ExpertStore {
   }
 
   ~ExpertStore() {
+#ifdef __linux__
+    if (!pread_workers_.empty()) {
+      {
+        std::lock_guard<std::mutex> lock(pread_mu_);
+        pread_stop_ = true;
+      }
+      pread_work_.notify_all();
+      for (auto& worker : pread_workers_) worker.join();
+    }
+#endif
     af_.close();
     if (ram_free) for (char* p : ram_pieces_) ram_free(p);
   }
@@ -581,12 +591,28 @@ struct ExpertStore {
   // sets of read slots (0: the caller's thread, 1: the expert cache's prefetch thread; two threads may read at once).
   // src (out): where the record is now, for the GPU copy: dst, or its place in the RAM tier (to_dst: always dst)
   struct Req { int layer, expert; void* dst; const void* src = nullptr; };
+  struct DemandStats {
+    uint64_t records = 0, bytes = 0, batches = 0, multi_batches = 0, parallel_batches = 0;
+    double ms = 0, multi_ms = 0;
+  };
+  static int verification_pread_qd() {
+#ifdef __linux__
+    static const int qd = [] {
+      const char* value = getenv("ARC_XPREAD_QD");
+      return value && strcmp(value, "2") == 0 ? 2 : value && strcmp(value, "4") == 0 ? 4 : 0;
+    }();
+    return qd;
+#else
+    return 0;
+#endif
+  }
   // keep: records read from the SSD may enter the tier (false: the expert cache's fill at load, ARC_XRAM_FILL=0, so
   // the tier holds what the GPU's cache does not; tier hits are still taken)
-  void read(std::vector<Req>& reqs, int set = 0, bool to_dst = false, bool keep = true) {
+  void read(std::vector<Req>& reqs, int set = 0, bool to_dst = false, bool keep = true, DemandStats* demand = nullptr,
+            int pread_qd = 0) {
     Slot* slots = slots_ + (set ? kQD : 0);
     if (!ram_rec_) {
-      read_ssd(reqs, slots);
+      read_ssd(reqs, slots, demand, pread_qd);
       for (Req& r : reqs) r.src = r.dst;
       return;
     }
@@ -614,7 +640,7 @@ struct ExpertStore {
       at.push_back(i);
     }
     try {
-      read_ssd(todo, slots);
+      read_ssd(todo, slots, demand, pread_qd);
     } catch (...) {
       for (const Req& t : todo) {  // (records not read: their reserved slots free again, the memory stays unused)
         std::atomic<char*>& slot = ram_rec_[(size_t)t.layer * n_expert + t.expert];
@@ -673,8 +699,102 @@ struct ExpertStore {
   std::vector<Req> ram_todo_[2];
   std::vector<size_t> ram_at_[2];
 
-  void read_ssd(const std::vector<Req>& reqs, Slot* slots) {
+#ifdef __linux__
+  std::vector<std::thread> pread_workers_;
+  std::mutex pread_mu_;
+  std::condition_variable pread_work_, pread_done_;
+  const std::vector<Req>* pread_batch_ = nullptr;
+  size_t pread_epoch_ = 0, pread_pending_ = 0;
+  std::atomic<size_t> pread_next_{0};
+  unsigned long pread_errors_[4] = {};
+  bool pread_stop_ = false;
+
+  unsigned long pread_lane(const std::vector<Req>& reqs, size_t lane) {
+    const int id = slots_[lane].id;
+    for (;;) {
+      const size_t i = pread_next_.fetch_add(1, std::memory_order_relaxed);
+      if (i >= reqs.size()) return 0;
+      const Req& r = reqs[i];
+      const LayerInfo& L = layers[r.layer];
+      const uint64_t off = L.off + (uint64_t)r.expert * L.rec;
+      if (af_.start(id, r.dst, (uint32_t)L.rec, off)) {
+        bytes_read += L.rec;
+        if (af_.finish(id)) {
+          g_expert_reads_done.fetch_add(1, std::memory_order_relaxed);
+          continue;
+        }
+      }
+      pread_next_.store(reqs.size(), std::memory_order_relaxed);
+      return af_.error(id);
+    }
+  }
+
+  // The caller owns slot 0. Each persistent worker owns one other slot until the batch drains.
+  void read_pread(const std::vector<Req>& reqs, size_t qd) {
+    while (pread_workers_.size() < qd - 1) {
+      const size_t lane = pread_workers_.size() + 1;
+      pread_workers_.emplace_back([this, lane] {
+        std::unique_lock<std::mutex> lock(pread_mu_);
+        size_t seen = 0;
+        for (;;) {
+          pread_work_.wait(lock, [&] { return pread_stop_ || pread_epoch_ != seen; });
+          if (pread_stop_) return;
+          seen = pread_epoch_;
+          const auto& batch = *pread_batch_;
+          lock.unlock();
+          pread_errors_[lane] = pread_lane(batch, lane);
+          lock.lock();
+          if (--pread_pending_ == 0) pread_done_.notify_one();
+        }
+      });
+    }
+    {
+      std::lock_guard<std::mutex> lock(pread_mu_);
+      pread_batch_ = &reqs;
+      pread_next_.store(0, std::memory_order_relaxed);
+      pread_pending_ = pread_workers_.size();
+      ++pread_epoch_;
+    }
+    pread_work_.notify_all();
+    pread_errors_[0] = pread_lane(reqs, 0);
+    std::unique_lock<std::mutex> lock(pread_mu_);
+    pread_done_.wait(lock, [&] { return pread_pending_ == 0; });
+    pread_batch_ = nullptr;
+    for (size_t lane = 0; lane < qd; ++lane)
+      if (pread_errors_[lane])
+        throw std::runtime_error("expert parallel read failed (" + std::to_string(pread_errors_[lane]) + ")");
+  }
+#endif
+
+  void read_ssd(const std::vector<Req>& reqs, Slot* slots, DemandStats* demand, int pread_qd) {
     if (reqs.empty()) return;
+    using Clock = std::chrono::steady_clock;
+    const auto t0 = demand ? Clock::now() : Clock::time_point{};
+#ifdef __linux__
+    const bool parallel = pread_qd > 1 && slots == slots_ && reqs.size() > 1;
+    if (parallel) read_pread(reqs, (size_t)pread_qd);
+    else read_file_slots(reqs, slots);
+#else
+    (void)pread_qd;
+    const bool parallel = false;
+    read_file_slots(reqs, slots);
+#endif
+    reads += reqs.size();
+    if (demand) {
+      const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+      ++demand->batches;
+      demand->parallel_batches += parallel;
+      demand->records += reqs.size();
+      for (const Req& r : reqs) demand->bytes += layers[r.layer].rec;
+      demand->ms += ms;
+      if (reqs.size() > 1) {
+        ++demand->multi_batches;
+        demand->multi_ms += ms;
+      }
+    }
+  }
+
+  void read_file_slots(const std::vector<Req>& reqs, Slot* slots) {
     size_t next = 0, done = 0;
     int busy = 0;
     auto issue = [&](int s) {
@@ -713,7 +833,6 @@ struct ExpertStore {
       }
       throw;
     }
-    reads += reqs.size();
   }
 
  public:

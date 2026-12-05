@@ -212,6 +212,7 @@
     if (!skip_x) rp_miss_stop();  // (a step that can miss an expert is not replayed, engine.h replay_family)
     std::vector<std::pair<int, int>> xmiss;  // (ARC_XCPU: the misses (expert, slot) the CPU computes, zero/cpu/engine_xcpu.h)
     gap_on_ = false;  // (set by the split path's read below; not left over from a layer that threw)
+    double split_route_ms = 0;
     if (skip_x) {
     } else if (xc_ && T == 1 && !ex.use_gemm && hp.moe_std && xsplit && !q2g && (!tp_moe() || xsplit_tp())) {
       tl1.resize(1 + 3 * (size_t)NU);
@@ -227,7 +228,8 @@
       //  gap_end below; the split path's reads and gaps in expert_stats, engine_stream.h)
       gap_t0_ = hclk::now();
       gap_on_ = true;
-      split_read_ms_ += std::chrono::duration<double, std::milli>(gap_t0_ - tr).count();
+      split_route_ms = std::chrono::duration<double, std::milli>(gap_t0_ - tr).count();
+      split_read_ms_ += split_route_ms;
       ++split_reads_;
       xt_hit_h_.assign(1, 0);
       xt_miss_h_.assign(1, 0);
@@ -309,7 +311,7 @@
         for (int t = 0; t < (*v)[0]; ++t) ids.push_back((*v)[1 + 3 * t]);
       if (!ids.empty()) xc_->ensure(L.il, ids.data(), ids.size(), false, false);
     } else if (xc_ && !skip_x) {
-      stream_layer(L, T, ex.use_gemm_gu, tl1.empty() ? nullptr : tl1.data());
+      stream_layer(L, T, ex.use_gemm_gu, tl1.empty() ? nullptr : tl1.data(), split_route_ms);
     }
     // ---- (2026-11-19, issue #56) a split token's missed experts read their table from the GPU. Their entries are
     //      written by the host in ensure() just after the cached experts' kernels read that same row of host memory;

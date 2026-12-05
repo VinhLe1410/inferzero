@@ -1245,7 +1245,8 @@ struct XCache {
   //  three times a chunk; at the back, the later layers of a pass took them before the next pass came back to them.
   //  I1.7 step 2; false for every other model, so their order is as before)
   bool keep_front = false;
-  void ensure(int l, const int* ids, size_t n, bool prompt, bool dummy_rest) {
+  void ensure(int l, const int* ids, size_t n, bool prompt, bool dummy_rest, ExpertStore::DemandStats* demand = nullptr,
+              int pread_qd = 0) {
     const zrt::WhyDefault why_("expert cache: ensure");  // (ARC_LAUNCH_STATS: its waits and cuts by cause)
     trace_ensure(l, ids, n, prompt);
     ens_l_ = l;  // (complement mode: tier_evict leaves this layer's records alone)
@@ -1388,7 +1389,7 @@ struct XCache {
           if (pre[miss[j]] >= 0) copies.push_back({pre[miss[j]], slot[j], -1}), pre[miss[j]] = -2;
       if (!reqs.empty()) {
         const auto t0 = std::chrono::steady_clock::now();
-        st.read(reqs, 0, false, !comp());  // (complement mode: the SSD's reads stay out of the tier)
+        st.read(reqs, 0, false, !comp(), demand, pread_qd);  // (complement mode: the SSD's reads stay out of the tier)
         read_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
       }
       for (auto& c : copies) {

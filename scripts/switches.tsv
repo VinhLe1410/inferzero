@@ -386,6 +386,7 @@ ARC_XCPU_KCOPY	the expert cache and its file	no	kind	decide after the owners' ch
 ARC_XCPU_Q2	the expert cache and its file	no	user	stays: a user option
 ARC_XCPU_THREADS	the expert cache and its file	no	docs	registry row
 ARC_XDEEP_MIN	the expert cache and its file	no	docs	registry row
+ARC_XDEMAND	logs, profiles and the KL tools	no	none	stays hidden: test / log / profile
 ARC_XFILL_OOM_TEST	tests	no	none	stays hidden: test / log / profile
 ARC_XHIST	logs, profiles and the KL tools	no	docs	stays hidden: test / log / profile
 ARC_XLIST_SYNC	the expert cache and its file	no	kind	stays hidden: test / log / profile
@@ -395,6 +396,7 @@ ARC_XMX_SPEED	the wide-tile XMX GEMM and the GPU kind	yes	kind	stays hidden: tes
 ARC_XMX_TRY	the wide-tile XMX GEMM and the GPU kind	yes	kind	stays hidden: test / log / profile
 ARC_XPF_MIN	the expert cache and its file	no	none	registry row
 ARC_XPLACE	the expert cache and its file	no	kind	registry row
+ARC_XPREAD_QD	the expert cache and its file	no	none	stays hidden: test / log / profile
 ARC_XRAM_FILL	the expert cache and its file	no	kind	registry row
 ARC_XRAM_GB	the expert cache and its file	no	kind,userdoc	stays: a user option
 ARC_XSPLIT	the expert cache and its file	no	kind	registry row

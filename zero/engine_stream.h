@@ -456,6 +456,18 @@
   int xall_prev_il_ = 1 << 30;   // (ARC_XALL: the last MoE layer of one token; a lower one starts the next token)
   using hclk = std::chrono::steady_clock;
   static double hms(hclk::time_point a) { return std::chrono::duration<double, std::milli>(hclk::now() - a).count(); }
+  static bool xdemand_on() {
+    static const bool on = getenv("ARC_XDEMAND") && atoi(getenv("ARC_XDEMAND")) != 0;
+    return on;
+  }
+  bool xdemand_prefill_ = false;
+  int xverify_pread_qd_ = 0;
+  struct ExpertDemand {
+    ExpertStore::DemandStats file;
+    uint64_t layers = 0;
+    double route_ms = 0, ensure_ms = 0, prefetch_join_ms = 0;
+  };
+  ExpertDemand xdemand_[4];
   // (2026-12-05, GPU-side routing step 3a: a one-token split layer's routing read (engine_moe.h), and the host's time
   //  from its return to the layer's first expert kernel, when the GPU has no kernel queued. By the layer's experts:
   //  0 hits and misses (the hits' kernels go first), 1 all hits, 2 misses read first (the SSD, the RAM tier or the
@@ -469,7 +481,7 @@
     ++gap_n_[kind];
     gap_on_ = false;
   }
-  void stream_layer(Layer& L, int T, bool gemm, const int* tl1 = nullptr) {
+  void stream_layer(Layer& L, int T, bool gemm, const int* tl1 = nullptr, double split_route_ms = 0) {
     const int NU = hp.n_expert_used;
     const auto h0 = hclk::now();
     std::vector<int>& ids = stream_ids_;  // (per engine: a split model's shards run this on threads of their own)
@@ -494,8 +506,22 @@
     struct KeepFront { bool& f; ~KeepFront() { f = false; } } keep_guard{xc_->keep_front};
     xc_->keep_front = hp.inkling && std::find(ink_order_.begin() + std::min(ink_pos_, ink_order_.size()), ink_order_.end(), L.il) !=
                                         ink_order_.end();
-    xc_->ensure(L.il, ids.data(), ids.size(), T > 8, gemm);
+    ExpertDemand* demand = nullptr;
+    if (xdemand_on()) {
+      const int phase = xdemand_prefill_ || seg_n_ > 0 ? 0
+                        : spec_ && T >= 2 && T <= 8 ? 2
+                        : T == 1 && L.il < hp.n_layer ? 1 : 3;
+      demand = &xdemand_[phase];
+    }
+    const double join_before = demand ? xc_->wait_ms : 0;
+    xc_->ensure(L.il, ids.data(), ids.size(), T > 8, gemm, demand ? &demand->file : nullptr, xverify_pread_qd_);
     const double ens_ms = hms(h1);
+    if (demand) {
+      ++demand->layers;
+      demand->route_ms += tl1 ? split_route_ms : sync_ms;
+      demand->ensure_ms += ens_ms;
+      demand->prefetch_join_ms += xc_->wait_ms - join_before;
+    }
     hst_ensure_ms_ += ens_ms;
     if (T == 1) gen_sync_ms_ += sync_ms, gen_ensure_ms_ += ens_ms, ++gen_waits_;
     static const bool xcheck = getenv("ARC_XCHECK") != nullptr;  // (debug: every tile's expert address is in a pool)
@@ -602,6 +628,21 @@
                (unsigned long long)gap_n_[1], gap_ms_[1], gap_ms_[1] / std::max<uint64_t>(1, gap_n_[1]),
                (unsigned long long)gap_n_[2], gap_ms_[2], gap_ms_[2] / std::max<uint64_t>(1, gap_n_[2]));
       out += s;
+    }
+    if (xdemand_on()) {
+      const char* phases[] = {"prefill", "decode-T1", "verify-T2-8", "other"};
+      for (size_t i = 0; i < sizeof phases / sizeof *phases; ++i) {
+        const auto& d = xdemand_[i];
+        const auto& f = d.file;
+        char s[512];
+        snprintf(s, sizeof s, "\nexpert demand %s: layers=%llu file_records=%llu file_bytes=%llu file_batches=%llu "
+                 "file_ms=%.3f multi_batches=%llu multi_file_ms=%.3f route_ms=%.3f prefetch_join_ms=%.3f ensure_other_ms=%.3f "
+                 "parallel_batches=%llu",
+                 phases[i], (unsigned long long)d.layers, (unsigned long long)f.records, (unsigned long long)f.bytes,
+                 (unsigned long long)f.batches, f.ms, (unsigned long long)f.multi_batches, f.multi_ms, d.route_ms,
+                 d.prefetch_join_ms, d.ensure_ms - f.ms - d.prefetch_join_ms, (unsigned long long)f.parallel_batches);
+        out += s;
+      }
     }
     return out;
   }
