@@ -60,7 +60,7 @@ int main() {
       clReleaseKernel(kernel);
       if (use_split) {
         cl_kernel combine = cl.kernel(split_program, "qsa_fa_combine");
-        set_args(combine, 0, parts, nh, splits, bo);
+        set_args(combine, 0, parts, nh, splits, pos, bo);
         size_t cg[3] = {256, nh, (size_t)rows}, cz[3] = {256, 1, 1};
         CL_CHECK(clEnqueueNDRangeKernel(cl.queue, combine, 3, nullptr, cg, cz, 0, nullptr, nullptr));
         clReleaseKernel(combine);

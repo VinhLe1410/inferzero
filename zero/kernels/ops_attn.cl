@@ -123,6 +123,9 @@ __kernel void attn_prep(__global const float* qkv, int ldq, int nh, int nkv, __g
 #define GQ 4
 #endif
 #define BC16(x, i) intel_sub_group_shuffle((x), (i))
+#ifdef FA_QSA_SPLIT
+static inline int qsa_fa_splits(int pos) { return min(64, (pos / 16 + 8) / 8); }
+#endif
 __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void attn_fa(__global const float* q, __global const half* kc, __global const half* vc, int ctx, int nh,
                       int nkv, int pos0, int M_valid, __global float* out
@@ -152,7 +155,10 @@ __kernel void attn_fa(__global const float* q, __global const half* kc, __global
 
   const int nblk = pos / 16 + 1;
 #ifdef FA_QSA_SPLIT
-  const int chunk = (nblk + nsplits - 1) / nsplits;
+  // Use the same partitions as decoding this query on its own.
+  const int row_splits = qsa_fa_splits(pos);
+  if (split >= row_splits) return;
+  const int chunk = (nblk + row_splits - 1) / row_splits;
   const int b0 = split * chunk, b1 = min(nblk, b0 + chunk);
 #else
   const int b0 = 0, b1 = nblk;
@@ -227,26 +233,30 @@ __kernel void attn_fa(__global const float* q, __global const half* kc, __global
   for (int r = 0; r < GQ; ++r) {
     const float L = sub_group_reduce_add(lp[r]);
 #ifdef FA_QSA_SPLIT
-    const size_t at = (((size_t)m * nh + hg * GQ + r) * nsplits + split) * 258;
-    vstore16(o[r], 0, parts + at + 16 * lane);
-    if (lane == 0) { parts[at + 256] = mx[r]; parts[at + 257] = L; }
-#else
+    if (row_splits > 1) {
+      const size_t at = (((size_t)m * nh + hg * GQ + r) * nsplits + split) * 258;
+      vstore16(o[r], 0, parts + at + 16 * lane);
+      if (lane == 0) { parts[at + 256] = mx[r]; parts[at + 257] = L; }
+      continue;
+    }
+#endif
     // (a row that saw no key, QSA: 0, not 0 / 0; audit 2026-11-18)
     vstore16(L > 0.0f ? o[r] / L : (float16)(0.0f), 0, out + ((size_t)m * nh + hg * GQ + r) * 256 + 16 * lane);
-#endif
   }
 }
 
 #ifdef FA_QSA_SPLIT
 // Stable merge of the unnormalized numerators and denominators from disjoint key ranges.
-__kernel void qsa_fa_combine(__global const float* parts, int nh, int nsplits, __global float* out) {
+__kernel void qsa_fa_combine(__global const float* parts, int nh, int nsplits, int pos0, __global float* out) {
   const int d = get_global_id(0), h = get_global_id(1), m = get_global_id(2);
+  const int row_splits = qsa_fa_splits(pos0 + m);
+  if (row_splits == 1) return;
   const size_t base = ((size_t)m * nh + h) * nsplits * 258;
   float maximum = -INFINITY;
-  for (int s = 0; s < nsplits; ++s)
+  for (int s = 0; s < row_splits; ++s)
     if (parts[base + (size_t)s * 258 + 257] > 0.0f) maximum = fmax(maximum, parts[base + (size_t)s * 258 + 256]);
   float numerator = 0.0f, denominator = 0.0f;
-  for (int s = 0; s < nsplits; ++s) {
+  for (int s = 0; s < row_splits; ++s) {
     const size_t at = base + (size_t)s * 258;
     const float L = parts[at + 257];
     if (L <= 0.0f) continue;
