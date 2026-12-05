@@ -634,10 +634,13 @@
     Layer& L = mtp_;
     hc_mix(L.hc_norm[0], L.hc_down[0], L.hc_up[0], n, Mp, act32_for(false), 0);
     layer_attn(L, n, Mp);
-    hc_combine(L.hc_down[0].N, n);
-    hc_mix(L.hc_norm[1], L.hc_down[1], L.hc_up[1], n, Mp, 1, 0);
-    layer_moe(L, n, Mp);
-    hc_combine(L.hc_down[1].N, n);
+    static const bool kv_only = getenv("ARC_MTP_PP_KV_ONLY") && atoi(getenv("ARC_MTP_PP_KV_ONLY")) != 0;
+    if (!kv_only || !hp.qwen4 || n <= 8 || logits || hout) {
+      hc_combine(L.hc_down[0].N, n);
+      hc_mix(L.hc_norm[1], L.hc_down[1], L.hc_up[1], n, Mp, 1, 0);
+      layer_moe(L, n, Mp);
+      hc_combine(L.hc_down[1].N, n);
+    }
     if (hout) CL_CHECK(clEnqueueCopyBuffer(cl_.queue, x_, hout, (size_t)(n - 1) * W4, 0, W4, 0, nullptr, nullptr));
     if (logits) {
       cur_T_ = 1;
