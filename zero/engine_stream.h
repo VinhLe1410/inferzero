@@ -516,7 +516,10 @@
       demand = &xdemand_[phase];
     }
     const double join_before = demand ? xc_->wait_ms : 0;
-    xc_->ensure(L.il, ids.data(), ids.size(), T > 8, gemm, demand ? &demand->file : nullptr, xverify_pread_qd_);
+    static const char* pp_read = getenv("ARC_XPREAD_PP");
+    const int pread_qd = hp.qwen4 && T > 8 && pp_read && strcmp(pp_read, "1") == 0
+                             ? ExpertStore::verification_pread_qd() : xverify_pread_qd_;
+    xc_->ensure(L.il, ids.data(), ids.size(), T > 8, gemm, demand ? &demand->file : nullptr, pread_qd);
     const double ens_ms = hms(h1);
     if (demand) {
       ++demand->layers;
