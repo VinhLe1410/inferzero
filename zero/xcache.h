@@ -313,9 +313,10 @@ struct XCache {
     hits += used;
   }
   bool in_shrink_ = false;  // (shrink's own copies out of memory: imm() -> flush -> the hook -> not again)
+  bool split_table_live = false;  // Device table snapshots cannot follow slot relocation during a split.
   bool shrink() {
     const zrt::WhyDefault why_("expert cache: shrink");  // (ARC_LAUNCH_STATS: its waits and cuts by cause)
-    if (in_shrink_) return false;
+    if (in_shrink_ || split_table_live) return false;
     struct Guard { bool& b; explicit Guard(bool& x) : b(x) { b = true; } ~Guard() { b = false; } } guard(in_shrink_);
     // (called from a kernel launch that ran out of memory: a failed prefetch's experts are dropped by join(), its
     // error is not thrown from here; the layer's ensure() reads them again and reports a lasting read error itself)

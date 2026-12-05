@@ -187,8 +187,20 @@
     // the reads are never experts of this layer, so the running kernels' experts stay put. Flash Next (22 % cached,
     // 84.5 % hits): 6.6 -> 7.3 tok/s. ARC_XSPLIT=0: all after the reads.
     static const bool xsplit = !getenv("ARC_XSPLIT") || atoi(getenv("ARC_XSPLIT")) != 0;
+#ifdef __linux__
+    static const bool xsplit_verify = getenv("ARC_XSPLIT_VERIFY") && atoi(getenv("ARC_XSPLIT_VERIFY")) != 0;
+#else
+    constexpr bool xsplit_verify = false;
+#endif
+    static const int xs_tab = getenv("ARC_XSPLIT_TAB") ? atoi(getenv("ARC_XSPLIT_TAB")) : 1;
+    const bool verify_split = xsplit_verify && xsplit && xs_tab == 1 && xc_ && hp.qwen4 && spec_ && !mtp_ext_ &&
+                              xverify_pread_qd_ == 2 && (T == 2 || T == 3) && L.il >= 0 && L.il < hp.n_layer &&
+                              !tp_on() && opt.pp_size == 1 && !q2f && !q2g && !ex.use_gemm_gu &&
+                              ex.gu == gemm::Route::ExpertSmall && ex.dn == gemm::Route::ExpertSmall &&
+                              n <= slots_ && (1 + 3 * (size_t)n) * sizeof(int) <= mtiles_->size &&
+                              (size_t)n * sizeof(int) <= minv_->size && xc_->pf_wait_[L.il % 2] != L.il && !xc_->comp();
     cl_mem tiles = mtiles_;
-    std::vector<int> tl1;
+    std::vector<int> tl, route_slots;
     // (a batched step of 2 Flash Next slots split the same way: the same tok/s, 2026-10-27: not kept)
     // (multi-GPU: off. With experts missing, a split model's logits changed from run to run with it (35B over 2 GPUs,
     //  ARC_TP_SIM, 2 GiB caches: up to 1.1 apart from step 7 on), never without it or with ARC_XVERIFY's syncs; the
@@ -213,16 +225,68 @@
     std::vector<std::pair<int, int>> xmiss;  // (ARC_XCPU: the misses (expert, slot) the CPU computes, zero/cpu/engine_xcpu.h)
     gap_on_ = false;  // (set by the split path's read below; not left over from a layer that threw)
     double split_route_ms = 0;
+    struct SplitTableGuard {
+      XCache* cache = nullptr;
+      ~SplitTableGuard() {
+        if (cache) cache->split_table_live = false;
+      }
+    } split_table;
+    auto write_split_tab = [&](bool hit) {
+      const size_t nb = (size_t)hp.n_expert * 8;
+      if (!xt_tab_) xt_tab_ = buf(nb);
+      static const bool tab_sync = getenv("ARC_XLIST_SYNC") && atoi(getenv("ARC_XLIST_SYNC")) != 0;
+      const uint64_t* row = xc_->xaddr + (size_t)L.il * hp.n_expert;
+      if (tab_sync || L.il < 0 || L.il >= xc_->NL) {
+        CL_CHECK(clEnqueueWriteBuffer(cl_.queue, xt_tab_, CL_TRUE, 0, nb, row, 0, nullptr, nullptr));
+      } else {
+        if (!xt_tab_h_) {
+          xt_tab_h_ = (uint8_t*)zrt::host_alloc(((size_t)xc_->NL + xsplit_verify) * nb);
+          host_ptrs_.push_back(xt_tab_h_);
+        }
+        // Keep both sources alive until the next routing wait. The miss copy follows the hit kernels on this list.
+        uint8_t* const h = xt_tab_h_ + (size_t)(hit ? xc_->NL : L.il) * nb;
+        memcpy(h, row, nb);
+        zrt::gpu_writes.fetch_add(1, std::memory_order_relaxed);
+        const zrt::WhyDefault why_("write");
+        try {
+          ZE_CHECK(zeCommandListAppendMemoryCopy(zrt::imm(), xt_tab_->ptr, h, nb, nullptr, 0, nullptr));
+        } catch (...) {
+          try { zrt::sync(); } catch (...) {}
+          throw;
+        }
+      }
+      xtab_l = xt_tab_;
+    };
     if (skip_x) {
-    } else if (xc_ && T == 1 && !ex.use_gemm && hp.moe_std && xsplit && !q2g && (!tp_moe() || xsplit_tp())) {
-      tl1.resize(1 + 3 * (size_t)NU);
-      const bool xcpu = xcpu_layer_ok(L);
+    } else if (verify_split || (xc_ && T == 1 && !ex.use_gemm && hp.moe_std && xsplit && !q2g && (!tp_moe() || xsplit_tp()))) {
+      tl.resize(1 + 3 * (size_t)n);
+      const bool xcpu = T == 1 && xcpu_layer_ok(L);
       const auto tr = hclk::now();
       if (xcpu)  // (with the CPU's inputs, one wait: zero/cpu/engine_xcpu.h)
-        xcpu_read_tiles(Mp, tl1, q2f && xcpu_q2());  // (two-pass mode: the residual's too, audit 2026-11-20 A2)
+        xcpu_read_tiles(Mp, tl, q2f && xcpu_q2());  // (two-pass mode: the residual's too, audit 2026-11-20 A2)
       else {
         const zrt::Why why("MoE routing read");  // (ARC_LAUNCH_STATS: its wait by cause)
-        CL_CHECK(clEnqueueReadBuffer(cl_.queue, mtiles_, CL_TRUE, 0, tl1.size() * 4, tl1.data(), 0, nullptr, nullptr));
+        const size_t nb = tl.size() * sizeof(int);
+        if (verify_split) {
+          // The inverse slot map keeps the cache's token-major order in the same wait as the tile read.
+          route_slots.resize(n);
+          const size_t ib = route_slots.size() * sizeof(int);
+          const std::lock_guard<std::mutex> lock(zrt::D().stage_mu);
+          char* h = zrt::staging(nb + ib);
+          try {
+            auto list = zrt::imm();
+            ZE_CHECK(zeCommandListAppendMemoryCopy(list, h, mtiles_->ptr, nb, nullptr, 0, nullptr));
+            ZE_CHECK(zeCommandListAppendMemoryCopy(list, h + nb, minv_->ptr, ib, nullptr, 0, nullptr));
+            zrt::sync();
+          } catch (...) {
+            try { zrt::sync(); } catch (...) {}
+            throw;
+          }
+          memcpy(tl.data(), h, nb);
+          memcpy(route_slots.data(), h + nb, ib);
+        } else {
+          CL_CHECK(clEnqueueReadBuffer(cl_.queue, mtiles_, CL_TRUE, 0, nb, tl.data(), 0, nullptr, nullptr));
+        }
       }
       // (the read waited for the queue: from here the GPU has no kernel queued until this layer's first expert kernel,
       //  gap_end below; the split path's reads and gaps in expert_stats, engine_stream.h)
@@ -242,17 +306,17 @@
         xc_->fill_commit_at(L.il, xcpu_tok_);
         xcpu_fill_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tf).count();
       }
-      for (int t = 0; t < tl1[0] && t < NU; ++t) {
-        const int e = tl1[1 + 3 * t];
+      for (int t = 0; t < tl[0] && t < n; ++t) {
+        const int e = tl[1 + 3 * t];
         const bool hit = xc_->cached(L.il, e);
         // (ARC_XCPU: a miss whose record is in the RAM tier goes to the CPU; one that is not is read and copied as
         //  before, which puts it in the tier for the next time)
         if (xcpu && !hit && xc_->st.ram_src(L.il, e)) {
-          xmiss.emplace_back(e, tl1[2 + 3 * t]);
+          xmiss.emplace_back(e, tl[2 + 3 * t]);
           continue;
         }
         auto& v = hit ? xt_hit_h_ : xt_miss_h_;
-        v.insert(v.end(), tl1.begin() + 1 + 3 * t, tl1.begin() + 4 + 3 * t);
+        v.insert(v.end(), tl.begin() + 1 + 3 * t, tl.begin() + 4 + 3 * t);
         ++v[0];
       }
       const int nh = xt_hit_h_[0], ng = xt_miss_h_[0];
@@ -262,7 +326,7 @@
       //  still read this memory, and the next write to it comes after the next layer's read. The same lists, the same
       //  results bit for bit; ARC_XLIST_SYNC=1: the blocking writes as before)
       auto write_lists = [&] {
-        const size_t nb = (1 + 3 * (size_t)NU) * 4;
+        const size_t nb = (1 + 3 * (size_t)NU * (xsplit_verify ? 3 : 1)) * 4;
         if (!xt_hit_) {
           xt_hit_ = buf(nb);
           xt_miss_ = buf(nb);
@@ -291,11 +355,18 @@
                                                nullptr));
       };
       if (nh > 0 && ng > 0) {
+        if (verify_split) {
+          // A shrink can relocate a hit even when ensure() would protect it from eviction.
+          split_table.cache = xc_.get();
+          xc_->split_table_live = true;
+        }
         write_lists();
+        if (verify_split) write_split_tab(true);
         gap_end(0);  // (the hits' kernels before the misses' reads)
         experts("moe_gateup", ep, gemm::Route::ExpertSmall, [&] { mm_expert_small_gu(L, ex, T, Mp, xt_hit_, xtab_l); });
         quant_h();
         experts("moe_down", ep, gemm::Route::ExpertSmall, [&] { mm_expert_small_dn(L, ex, T, xt_hit_, xtab_l); });
+        if (verify_split) zrt::flush(zrt::D());
         tiles = xt_miss_;
       } else if (!xmiss.empty() && nh + ng > 0) {  // (the GPU's experts are the hits alone, or the copied misses alone)
         write_lists();
@@ -311,7 +382,7 @@
         for (int t = 0; t < (*v)[0]; ++t) ids.push_back((*v)[1 + 3 * t]);
       if (!ids.empty()) xc_->ensure(L.il, ids.data(), ids.size(), false, false);
     } else if (xc_ && !skip_x) {
-      stream_layer(L, T, ex.use_gemm_gu, tl1.empty() ? nullptr : tl1.data(), split_route_ms);
+      stream_layer(L, T, ex.use_gemm_gu, tl, split_route_ms, route_slots);
     }
     // ---- (2026-11-19, issue #56) a split token's missed experts read their table from the GPU. Their entries are
     //      written by the host in ensure() just after the cached experts' kernels read that same row of host memory;
@@ -324,36 +395,8 @@
     //      10 of 13 top tokens; with 1: 0.0075 / 0.026, 13 of 13, as ARC_XSPLIT=0). Nothing in it is Alchemist's: the
     //      read is the same on every GPU. (Also no longer computed from the first engine's GPU for all of a split)
     if (tiles == xt_miss_ && xt_miss_) {
-      static const int xs_tab = getenv("ARC_XSPLIT_TAB") ? atoi(getenv("ARC_XSPLIT_TAB")) : 1;
       if (xs_tab == 1) {
-        const size_t nb = (size_t)hp.n_expert * 8;
-        if (!xt_tab_) xt_tab_ = buf(nb);
-        // (design-step-waits step 1, 2026-12-03: the row copied into pinned host staging, a slot per layer, and an
-        //  appended copy from it, as write_lists does, instead of the blocking write's two waits. A slot is written
-        //  again only at its layer's next split, after that layer's routing read has waited for the queue, so the
-        //  copy has run by then; zrt::imm() keeps it in order with the kernels around it. The same bytes: bit for bit.
-        //  ARC_XLIST_SYNC=1: the blocking write as before)
-        static const bool tab_sync = getenv("ARC_XLIST_SYNC") && atoi(getenv("ARC_XLIST_SYNC")) != 0;
-        const uint64_t* row = xc_->xaddr + (size_t)L.il * hp.n_expert;
-        if (tab_sync || L.il < 0 || L.il >= xc_->NL) {
-          CL_CHECK(clEnqueueWriteBuffer(cl_.queue, xt_tab_, CL_TRUE, 0, nb, row, 0, nullptr, nullptr));
-        } else {
-          if (!xt_tab_h_) {
-            xt_tab_h_ = (uint8_t*)zrt::host_alloc((size_t)xc_->NL * nb);
-            host_ptrs_.push_back(xt_tab_h_);
-          }
-          uint8_t* const h = xt_tab_h_ + (size_t)L.il * nb;
-          memcpy(h, row, nb);
-          zrt::gpu_writes.fetch_add(1, std::memory_order_relaxed);  // (as clEnqueueWriteBuffer counts it)
-          const zrt::WhyDefault why_("write");
-          try {
-            ZE_CHECK(zeCommandListAppendMemoryCopy(zrt::imm(), xt_tab_->ptr, h, nb, nullptr, 0, nullptr));
-          } catch (...) {  // (the queue drained before the error goes on: no copy left reading the slot)
-            try { zrt::sync(); } catch (...) {}
-            throw;
-          }
-        }
-        xtab_l = xt_tab_;
+        write_split_tab(false);
       } else if (xs_tab == 2) {
         zrt::sync();
       }
@@ -430,6 +473,7 @@
       size_t gws[2] = {((size_t)E + 255) / 256 * 256, (size_t)T}, lws[2] = {256, 1};  // (moe_combine checks c < N)
       run("moe_combine", k, 2, gws, lws);
     }
+    if (split_table.cache) zrt::flush(zrt::D());
     if (!xmiss.empty()) {  // (the CPU's experts into the cache in the background, for the next tokens)
       const auto tf = std::chrono::steady_clock::now();
       std::vector<int> ids;

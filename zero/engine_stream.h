@@ -481,26 +481,35 @@
     ++gap_n_[kind];
     gap_on_ = false;
   }
-  void stream_layer(Layer& L, int T, bool gemm, const int* tl1 = nullptr, double split_route_ms = 0) {
+  void stream_layer(Layer& L, int T, bool gemm, const std::vector<int>& tiles, double split_route_ms,
+                    const std::vector<int>& route_slots) {
     const int NU = hp.n_expert_used;
     const auto h0 = hclk::now();
     std::vector<int>& ids = stream_ids_;  // (per engine: a split model's shards run this on threads of their own)
     ids.resize((size_t)T * NU);
-    if (T == 1) {
-      std::vector<int> tl(1 + 3 * NU);
-      if (tl1)
-        std::copy(tl1, tl1 + tl.size(), tl.begin());
-      else
+    if (!route_slots.empty()) {
+      std::vector<int> slot_ids(ids.size());
+      for (int t = 0; t < tiles[0] && t < T * NU; ++t) {
+        const int* tile = tiles.data() + 1 + 3 * t;
+        std::fill_n(slot_ids.begin() + tile[1], tile[2], tile[0]);
+      }
+      for (size_t i = 0; i < ids.size(); ++i) ids[i] = slot_ids[route_slots[i]];
+    } else if (T == 1) {
+      std::vector<int> tl;
+      if (tiles.empty()) {
+        tl.resize(1 + 3 * NU);
         CL_CHECK(clEnqueueReadBuffer(cl_.queue, mtiles_, CL_TRUE, 0, tl.size() * 4, tl.data(), 0, nullptr, nullptr));
+      }
+      const auto& read_tiles = tiles.empty() ? tl : tiles;
       // (NU tiles; fewer on a split model's GPU, its experts' only)
-      ids.resize((size_t)std::clamp(tl[0], 0, NU));
-      for (size_t k = 0; k < ids.size(); ++k) ids[k] = tl[1 + 3 * k];
+      ids.resize((size_t)std::clamp(read_tiles[0], 0, NU));
+      for (size_t k = 0; k < ids.size(); ++k) ids[k] = read_tiles[1 + 3 * k];
     } else {
       CL_CHECK(clEnqueueReadBuffer(cl_.queue, mids_, CL_TRUE, 0, ids.size() * 4, ids.data(), 0, nullptr, nullptr));
     }
     const auto h1 = hclk::now();
     const double sync_ms = std::chrono::duration<double, std::milli>(h1 - h0).count();
-    hst_sync_ms_ += sync_ms;
+    hst_sync_ms_ += sync_ms + (route_slots.empty() ? 0 : split_route_ms);
     // (Inkling: whether this layer runs again in this forward, a later loop pass: its experts kept at the list's front)
     //  (cleared on every way out, an ensure() that throws included: the Researcher's review of 4546f5d)
     struct KeepFront { bool& f; ~KeepFront() { f = false; } } keep_guard{xc_->keep_front};
@@ -518,7 +527,7 @@
     const double ens_ms = hms(h1);
     if (demand) {
       ++demand->layers;
-      demand->route_ms += tl1 ? split_route_ms : sync_ms;
+      demand->route_ms += tiles.empty() ? sync_ms : split_route_ms;
       demand->ensure_ms += ens_ms;
       demand->prefetch_join_ms += xc_->wait_ms - join_before;
     }
@@ -526,9 +535,13 @@
     if (T == 1) gen_sync_ms_ += sync_ms, gen_ensure_ms_ += ens_ms, ++gen_waits_;
     static const bool xcheck = getenv("ARC_XCHECK") != nullptr;  // (debug: every tile's expert address is in a pool)
     if (xcheck) {
-      const int max_t = T * NU + hp.n_expert + 1;
-      std::vector<int> tl(1 + 3 * (size_t)max_t);
-      CL_CHECK(clEnqueueReadBuffer(cl_.queue, mtiles_, CL_TRUE, 0, tl.size() * 4, tl.data(), 0, nullptr, nullptr));
+      const int max_t = route_slots.empty() ? T * NU + hp.n_expert + 1 : T * NU;
+      std::vector<int> fetched;
+      if (route_slots.empty()) {
+        fetched.resize(1 + 3 * (size_t)max_t);
+        CL_CHECK(clEnqueueReadBuffer(cl_.queue, mtiles_, CL_TRUE, 0, fetched.size() * 4, fetched.data(), 0, nullptr, nullptr));
+      }
+      const auto& tl = route_slots.empty() ? fetched : tiles;
       const uint64_t* xa = xc_->xaddr + (size_t)L.il * hp.n_expert;
       auto valid = [&](uint64_t a) {
         for (auto& P : xc_->pools)
