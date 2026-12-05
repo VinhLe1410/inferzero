@@ -545,8 +545,8 @@
     }
     if (!one_pass && ok && !client_gone() && gen_cut > done && gen_cut < P.size()) {
       ok = feed(gen_cut);
-      // (naive alternative: drop the duplicate copy, keep slot 0)
-      if (ok) eng_.snapshot(0);
+      // (no-drop alternative: one copy, slot 0 keeps its old snapshot)
+      if (ok) eng_.snapshot(turn_cut == gen_cut ? 2 : 0);
     }
     if (ok && !client_gone()) ok = feed(P.size());
     if (ok && done == P.size()) eng_.snapshot(1);
