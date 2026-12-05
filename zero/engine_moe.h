@@ -58,6 +58,13 @@
     const int fused = cur_T_ > 8 && !q2mm_ && !h8_q2() && !hp.ds41 ? 1 : 0;  // (ARC_H8_Q2: two passes, no fused epilogue)
     cl_mem rl = ink ? ink_rl_ : rl_, gu = big_;
     const int ldl = ink ? hp.n_expert : NR;  // (the router rows' stride: Inkling's f32 logits have no gate column)
+    static const bool pipe_verify = getenv("ARC_VERIFY_PIPE") && atoi(getenv("ARC_VERIFY_PIPE")) != 0;
+    const bool late_gu = pipe_verify && hp.qwen4 && xc_ && spec_ && !mtp_ext_ && !tp_on() && opt.pp_size == 1 &&
+                         xverify_pread_qd_ == 2 && T >= 2 && T <= 8 && !fused;
+    auto shared_gu = [&] {
+      linear("gemm_gate_sh", L.gate_sh, Mp, big_, 2 * Fs, 0, 0, true);
+      linear("gemm_up_sh", L.up_sh, Mp, big_, 2 * Fs, Fs, 0, true);
+    };
     if (g4 || ink) {
       // (done above; Inkling: by ink_layer)
     } else if (T == 1 && L.rgu.raw) {
@@ -70,14 +77,13 @@
       linear("gemm_up_sh", L.up_sh, Mp, big_, Fs, 0, 2, true);
     } else {
       if (!L.router_bf16) linear("gemm_router", L.router, Mp, rl_, NR, 0, 0, true);
-      linear("gemm_gate_sh", L.gate_sh, Mp, big_, 2 * Fs, 0, 0, true);
-      linear("gemm_up_sh", L.up_sh, Mp, big_, 2 * Fs, Fs, 0, true);
+      if (!late_gu) shared_gu();
     }
     if (gc_rl_) gc_route_set(rl, T, ldl);  // (tools/gemm_check.cpp: routings of its own, zero/gemm_check.h; null otherwise)
     // routing, then the slots grouped by expert and their tiles
     // (the experts' plan, zero/gemm/strategies/expert.h: the routes of gate / up and down, their tiles, rows and
     //  kernels' options, by today's rules (moved from here unchanged, 2026-12-05); the routes below only read it)
-    const gemm::Plan ep = plan_experts(L, T);
+    gemm::Plan ep = plan_experts(L, T);
     const gemm::ExpertParams& ex = ep.ex;
     const bool q2f = ex.q2f, q2g = ex.q2g;
     const int tm = ex.tm, n = ex.n;
@@ -194,7 +200,7 @@
 #endif
     static const int xs_tab = getenv("ARC_XSPLIT_TAB") ? atoi(getenv("ARC_XSPLIT_TAB")) : 1;
     const bool verify_split = xsplit_verify && xsplit && xs_tab == 1 && xc_ && hp.qwen4 && spec_ && !mtp_ext_ &&
-                              xverify_pread_qd_ == 2 && (T == 2 || T == 3) && L.il >= 0 && L.il < hp.n_layer &&
+                              xverify_pread_qd_ == 2 && T >= 2 && T <= (pipe_verify ? 8 : 3) && L.il >= 0 && L.il < hp.n_layer &&
                               !tp_on() && opt.pp_size == 1 && !q2f && !q2g && !ex.use_gemm_gu &&
                               ex.gu == gemm::Route::ExpertSmall && ex.dn == gemm::Route::ExpertSmall &&
                               n <= slots_ && (1 + 3 * (size_t)n) * sizeof(int) <= mtiles_->size &&
@@ -294,6 +300,10 @@
       split_route_ms = std::chrono::duration<double, std::milli>(gap_t0_ - tr).count();
       split_read_ms_ += split_route_ms;
       ++split_reads_;
+      if (late_gu) {
+        shared_gu();
+        zrt::flush(zrt::D());
+      }
       xt_hit_h_.assign(1, 0);
       xt_miss_h_.assign(1, 0);
       if (xcpu) {  // (the background fills of this layer from earlier tokens: cached from here on, xcache.h fill_commit_at)
@@ -325,7 +335,7 @@
       //  still read this memory, and the next write to it comes after the next layer's read. The same lists, the same
       //  results bit for bit; ARC_XLIST_SYNC=1: the blocking writes as before)
       auto write_lists = [&] {
-        const size_t nb = (1 + 3 * (size_t)NU * (xsplit_verify ? 3 : 1)) * 4;
+        const size_t nb = (1 + 3 * (size_t)NU * (xsplit_verify ? (pipe_verify ? 8 : 3) : 1)) * 4;
         if (!xt_hit_) {
           xt_hit_ = buf(nb);
           xt_miss_ = buf(nb);
@@ -361,6 +371,7 @@
         }
         write_lists();
         if (verify_split) write_split_tab(true);
+        if (late_gu) ep.ex.max_tiles = nh;
         gap_end(0);  // (the hits' kernels before the misses' reads)
         experts("moe_gateup", ep, gemm::Route::ExpertSmall, [&] { mm_expert_small_gu(L, ex, T, Mp, xt_hit_, xtab_l); });
         quant_h();
@@ -371,7 +382,9 @@
         write_lists();
         tiles = nh > 0 ? xt_hit_ : xt_miss_;
       }
+      if (late_gu) ep.ex.max_tiles = ng ? ng : nh;
     }
+    if (late_gu && (skip_x || !verify_split)) shared_gu();
     // (decode + GEMM decodes every expert of a group: the layer's experts all resident first)
     // (ARC_XCPU: the GPU's experts, hits and the misses not in the RAM tier, through ensure; the CPU's are not copied)
     const bool xgpu = xmiss.empty() || xt_hit_h_[0] + xt_miss_h_[0] > 0;
