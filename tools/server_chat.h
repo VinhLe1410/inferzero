@@ -374,11 +374,8 @@
     // the client drops (Pi does), right inside it: a snapshot here serves both.
     // (Inkling 2: no generation prompt, the model writes its own <|message_model|>: the turn starts at the prompt's end,
     //  whose snapshot (slot 1) serves both)
-    static const bool short_pass = getenv("ARC_SHORT_PASS") && strcmp(getenv("ARC_SHORT_PASS"), "1") == 0;
-    const bool prompt_end_only = short_pass && q4_ && !cache_prompt && slots_.size() == 1 && !sess_cap_ &&
-                                 prefix_dir_.empty() && spans.empty() && P.size() <= 256 && P.size() <= (size_t)eng_.max_chunk;
     size_t gen_cut = ink_ ? P.size() : 0;
-    for (size_t i = P.size(); !ink_ && !prompt_end_only && i-- > 0;)
+    for (size_t i = P.size(); !ink_ && i-- > 0;)
       if (P[i] == im_start_) { gen_cut = i; break; }
     // Qwen: the start of the first assistant turn after the user's last message (tool results come as user messages
     // starting with <tool_response>, which do not count); a snapshot there survives the turn's tool calls
@@ -531,17 +528,22 @@
       eng_.rope_shift = shift_at(done);
       return true;
     };
+    static const bool try_short_pass = getenv("ARC_SHORT_PASS") && strcmp(getenv("ARC_SHORT_PASS"), "1") == 0;
+    const bool one_pass = try_short_pass && q4_ && !cache_prompt && !sess_cap_ && prefix_dir_.empty() &&
+                          spans.empty() && slots_.size() == 1 && P.size() <= 256 && P.size() <= (size_t)eng_.max_chunk;
+    if (try_short_pass)
+      LOG_INF("[%s] ARC_SHORT_PASS=1: %s\n", id.c_str(), one_pass ? "one prompt feed" : "usual prompt feeds");
     bool ok = true;  // the prompt was processed up to where the stage aimed
-    if (sys_cut > done && sys_cut < gen_cut) {
+    if (!one_pass && sys_cut > done && sys_cut < gen_cut) {
       ok = feed(sys_cut);
       if (ok && !rings_) eng_.snapshot_host();  // (ring models resume anywhere in their cache: rewind())
       if (ok) save_prefix(P, sys_cut, folder);
     }
-    if (ok && !client_gone() && turn_cut > done && turn_cut < gen_cut) {
+    if (!one_pass && ok && !client_gone() && turn_cut > done && turn_cut < gen_cut) {
       ok = feed(turn_cut);
       if (ok) eng_.snapshot(2);
     }
-    if (ok && !client_gone() && gen_cut > done && gen_cut < P.size()) {
+    if (!one_pass && ok && !client_gone() && gen_cut > done && gen_cut < P.size()) {
       ok = feed(gen_cut);
       if (ok) eng_.snapshot(0);
       if (ok && turn_cut == gen_cut) eng_.snapshot(2);
