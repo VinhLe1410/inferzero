@@ -374,7 +374,7 @@
     run("attention", k, 3, gws, lws);
     if (split) {
       cl_kernel combine = kernel("ops", defs, "qsa_fa_combine");
-      set_args(combine, 0, fa_part_, nh, ns, o_);
+      set_args(combine, 0, fa_part_, nh, ns, pp, o_);
       size_t global[3] = {256, (size_t)nh, (size_t)T}, local[3] = {256, 1, 1};
       run("attn_combine", combine, 3, global, local);
     }

@@ -2,6 +2,7 @@
 // Linux: g++ -std=c++20 -O2 -mavx2 -mf16c -include src/cpu_check.h -include src/log.h -Ithird_party tests/test_qsa_float.cpp -ldl -o /tmp/test_qsa_float
 #include "../zero/clrt.h"
 #include "../src/quants.h"
+#include <cstring>
 #include <random>
 #include <cstdio>
 
@@ -18,9 +19,11 @@ int main() {
   std::normal_distribution<float> nd;
   const int nh = 4, nkv = 1, hd = 256;
   int failures = 0, checks = 0;
-  for (int split : {0, 1}) for (int cap : {80, 262144}) for (int qr : {2, 4, 8}) for (int T : {1, 3, 17}) for (int mode = 0; mode < 4; ++mode) {
-    if (cap > 80 && (qr != 4 || T != 3 || mode != 3)) continue;
-    const int pos0 = cap > 80 ? cap - 24 : 41;
+  for (int split : {0, 1}) for (int cap : {80, 144, 272, 262144}) for (int qr : {2, 4, 8}) for (int T : {1, 3, 17}) for (int mode = 0; mode < 4; ++mode) {
+    const bool crossing = cap == 144 || cap == 272;
+    if (crossing && (!split || qr != 4 || T != 3 || (mode != 0 && mode != 2))) continue;
+    if (cap == 262144 && (qr != 4 || T != 3 || mode != 3)) continue;
+    const int pos0 = crossing ? cap - 18 : cap > 80 ? cap - 24 : 41;
     const int words = (cap / qr + 31) / 32, qmw = mode ? words : 0;
     std::vector<float> q((size_t)T * nh * hd), out(q.size());
     std::vector<uint16_t> k(cap * hd), v(cap * hd);
@@ -46,21 +49,41 @@ int main() {
     cl_mem bv = cl.buffer(CL_MEM_READ_ONLY, v.size() * 2, v.data());
     cl_mem bm = cl.buffer(CL_MEM_READ_ONLY, masks.size() * 4, masks.data());
     cl_mem bo = cl.buffer(CL_MEM_READ_WRITE, out.size() * 4);
-    const int ns = split ? (cap > 80 ? 64 : 7) : 1;
+    const int ns = split ? std::min(64, (pos0 + T + 127) / 128) : 1;
     cl_mem parts = cl.buffer(CL_MEM_READ_WRITE, (size_t)T * nh * ns * 258 * 4);
-    cl_kernel kernel = cl.kernel(split ? split_program : ordinary, "attn_fa");
-    set_args(kernel, 0, bq, bk, bv, cap, nh, nkv, pos0, T, bo, bm, qmw, qr);
-    if (split) set_args(kernel, 12, ns, parts);
-    size_t global[3] = {16, nh / 2, (size_t)((T * ns + 15) / 16 * 16)}, local[3] = {16, 1, 16};
-    CL_CHECK(clEnqueueNDRangeKernel(cl.queue, kernel, 3, nullptr, global, local, 0, nullptr, nullptr));
-    if (split) {
-      cl_kernel combine = cl.kernel(split_program, "qsa_fa_combine");
-      set_args(combine, 0, parts, nh, ns, bo);
-      size_t cg[3] = {256, nh, (size_t)T}, cz[3] = {256, 1, 1};
-      CL_CHECK(clEnqueueNDRangeKernel(cl.queue, combine, 3, nullptr, cg, cz, 0, nullptr, nullptr));
-      clReleaseKernel(combine);
-    }
+    auto run = [&](cl_mem queries, cl_mem mask, int pos, int rows, int splits, bool use_split) {
+      cl_kernel kernel = cl.kernel(use_split ? split_program : ordinary, "attn_fa");
+      set_args(kernel, 0, queries, bk, bv, cap, nh, nkv, pos, rows, bo, mask, qmw, qr);
+      if (use_split) set_args(kernel, 12, splits, parts);
+      size_t global[3] = {16, nh / 2, (size_t)((rows * splits + 15) / 16 * 16)}, local[3] = {16, 1, 16};
+      CL_CHECK(clEnqueueNDRangeKernel(cl.queue, kernel, 3, nullptr, global, local, 0, nullptr, nullptr));
+      clReleaseKernel(kernel);
+      if (use_split) {
+        cl_kernel combine = cl.kernel(split_program, "qsa_fa_combine");
+        set_args(combine, 0, parts, nh, splits, pos, bo);
+        size_t cg[3] = {256, nh, (size_t)rows}, cz[3] = {256, 1, 1};
+        CL_CHECK(clEnqueueNDRangeKernel(cl.queue, combine, 3, nullptr, cg, cz, 0, nullptr, nullptr));
+        clReleaseKernel(combine);
+      }
+    };
+    run(bq, bm, pos0, T, ns, split != 0);
     CL_CHECK(clEnqueueReadBuffer(cl.queue, bo, CL_TRUE, 0, out.size() * 4, out.data(), 0, nullptr, nullptr));
+    if (crossing) {
+      std::vector<float> single(nh * hd);
+      for (int t = 0; t < T; ++t) {
+        const int pos = pos0 + t, single_splits = (pos + 128) / 128;
+        float* qrow = q.data() + (size_t)t * nh * hd;
+        cl_mem sq = cl.buffer(CL_MEM_READ_ONLY, single.size() * 4, qrow);
+        cl_mem sm = cl.buffer(CL_MEM_READ_ONLY, (size_t)words * 4, masks.data() + t * words);
+        run(sq, sm, pos, 1, single_splits, single_splits > 1);
+        CL_CHECK(clEnqueueReadBuffer(cl.queue, bo, CL_TRUE, 0, single.size() * 4, single.data(), 0, nullptr, nullptr));
+        const bool equal = memcmp(out.data() + (size_t)t * nh * hd, single.data(), single.size() * 4) == 0;
+        failures += !equal; ++checks;
+        printf("grouped versus single pos=%d mode=%d %s\n", pos, mode, equal ? "PASS" : "FAIL");
+        clReleaseMemObject(sq);
+        clReleaseMemObject(sm);
+      }
+    }
     double error = 0, norm = 0;
     for (int t = 0; t < T; ++t) for (int h = 0; h < nh; ++h) {
       std::vector<double> scores;
@@ -84,7 +107,6 @@ int main() {
     failures += !ok; ++checks;
     printf("split=%d cap=%d QR=%d T=%d mode=%d relative_L2=%.3g %s\n", split, cap, qr, T, mode, relative, ok ? "PASS" : "FAIL");
     for (cl_mem b : {bq, bk, bv, bm, bo, parts}) clReleaseMemObject(b);
-    clReleaseKernel(kernel);
   }
   printf("masked float attention: %d checks, %d failures\n", checks, failures);
   return failures ? 1 : 0;
