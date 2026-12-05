@@ -39,6 +39,10 @@
 #include <sys/file.h>  // (flock: BuildLock)
 #include <sys/mman.h>
 #include <sys/stat.h>
+#ifdef __linux__
+#include <linux/mman.h>
+#include <sys/syscall.h>
+#endif
 #include <unistd.h>
 #ifndef __stdcall
 #define __stdcall  // (the GPU runtimes' calling convention: the only one on x86-64 Linux)
@@ -237,9 +241,19 @@ class AsyncFile {
 #endif
     return 0;
   }
+#ifdef __linux__
+  bool open_decode_cache(const char* path) {
+    decode_fd_ = ::open(path, O_RDONLY | O_CLOEXEC);
+    if (decode_fd_ < 0) return false;
+    posix_fadvise(fd_, 0, 0, POSIX_FADV_RANDOM);
+    posix_fadvise(decode_fd_, 0, 0, POSIX_FADV_RANDOM);
+    return true;
+  }
+#endif
   // a read of n bytes at `off` into dst on slot s; false: it failed to start (error() says why)
-  bool start(int s, void* dst, uint32_t n, uint64_t off) {
+  bool start(int s, void* dst, uint32_t n, uint64_t off, bool reusable = false) {
 #ifdef _WIN32
+    (void)reusable;
     OVERLAPPED& ov = ov_[s];
     ZeroMemory(&ov, sizeof ov);
     ov.Offset = (DWORD)off;
@@ -251,6 +265,20 @@ class AsyncFile {
     size_t got = 0, end = 0;  // (end: the furthest byte read so far)
     ok_[s] = false;
     err_[s] = 0;  // (no number left from an earlier read of this slot)
+    int fd = fd_;
+#ifdef __linux__
+    if (decode_fd_ >= 0) {
+      if (reusable) fd = decode_fd_;
+#ifdef SYS_cachestat
+      else {
+        cachestat_range range{off, n};
+        struct cachestat cached{};
+        if (syscall(SYS_cachestat, decode_fd_, &range, &cached, 0) == 0 && cached.nr_cache == (n + 4095ull) / 4096)
+          fd = decode_fd_;
+      }
+#endif
+    }
+#endif
     while (got < n) {
       // (EFAULT: Level Zero host memory the CPU can write but O_DIRECT cannot pin, on some Linux drivers: read
       //  again through a 4 KB-aligned buffer of this slot, the file still unbuffered; pull request #24, a B70)
@@ -259,7 +287,7 @@ class AsyncFile {
         stage_[s] = nullptr;
         stage_bytes_[s] = 0;
       }
-      const ssize_t r = pread(fd_, stage_[s] ? (char*)stage_[s] + got : (char*)dst + got,
+      const ssize_t r = pread(fd, stage_[s] ? (char*)stage_[s] + got : (char*)dst + got,
                               n - got, (off_t)(off + got));
       if (r < 0) {
         if (errno == EINTR) continue;
@@ -283,7 +311,7 @@ class AsyncFile {
       // (O_DIRECT: a short read that ends inside a 4 KB block, the file's end there or a partial read, is tried again
       //  from that block's start, not from its last byte: an unaligned offset, buffer and length, which the kernel
       //  refuses (EINVAL). No progress past `end` then: the file's end, as above)
-      if (direct_ && got < n && (got & 4095)) got &= ~(size_t)4095;
+      if (fd == fd_ && direct_ && got < n && (got & 4095)) got &= ~(size_t)4095;
     }
     ok_[s] = true;
     return true;
@@ -337,6 +365,10 @@ class AsyncFile {
     if (h_ != INVALID_HANDLE_VALUE) CloseHandle(h_);
     h_ = INVALID_HANDLE_VALUE;
 #else
+#ifdef __linux__
+    if (decode_fd_ >= 0) ::close(decode_fd_);
+    decode_fd_ = -1;
+#endif
     if (fd_ >= 0) ::close(fd_);
     fd_ = -1;
     direct_ = false;
@@ -356,6 +388,9 @@ class AsyncFile {
   HANDLE ev_[kMaxSlots] = {};
   OVERLAPPED ov_[kMaxSlots] = {};
 #else
+#ifdef __linux__
+  int decode_fd_ = -1;
+#endif
   int fd_ = -1;
   bool direct_ = false;  // (opened with O_DIRECT: reads at 4 KB-aligned offsets only)
   unsigned long err_[kMaxSlots] = {};  // (per slot: the two reading threads use slots of their own)

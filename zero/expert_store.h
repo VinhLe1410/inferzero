@@ -476,6 +476,12 @@ struct ExpertStore {
     if (op == 1) throw std::runtime_error("cannot open " + path);
     if (op == 2) throw std::runtime_error("cannot create the read events");
     buffered_ = xbuf_forced() == 1;
+#ifdef __linux__
+    if (const char* mode = getenv("ARC_XBUF"); mode && strcmp(mode, "decode") == 0) {
+      if (!af_.open_decode_cache(path.c_str())) throw std::runtime_error("cannot open decode cache for " + path);
+      zlog::eprintf("inferzero: caching decode expert reads; prompt scans reuse resident records (ARC_XBUF=decode)\n");
+    }
+#endif
   }
   // ARC_XBUF: 1 / 0 force the OS file cache on / off; -1, not set: the engine's rule decides (xbuf_auto)
   static int xbuf_forced() {
@@ -609,10 +615,10 @@ struct ExpertStore {
   // keep: records read from the SSD may enter the tier (false: the expert cache's fill at load, ARC_XRAM_FILL=0, so
   // the tier holds what the GPU's cache does not; tier hits are still taken)
   void read(std::vector<Req>& reqs, int set = 0, bool to_dst = false, bool keep = true, DemandStats* demand = nullptr,
-            int pread_qd = 0) {
+            int pread_qd = 0, bool reusable = false) {
     Slot* slots = slots_ + (set ? kQD : 0);
     if (!ram_rec_) {
-      read_ssd(reqs, slots, demand, pread_qd);
+      read_ssd(reqs, slots, demand, pread_qd, reusable);
       for (Req& r : reqs) r.src = r.dst;
       return;
     }
@@ -640,7 +646,7 @@ struct ExpertStore {
       at.push_back(i);
     }
     try {
-      read_ssd(todo, slots, demand, pread_qd);
+      read_ssd(todo, slots, demand, pread_qd, reusable);
     } catch (...) {
       for (const Req& t : todo) {  // (records not read: their reserved slots free again, the memory stays unused)
         std::atomic<char*>& slot = ram_rec_[(size_t)t.layer * n_expert + t.expert];
@@ -717,7 +723,7 @@ struct ExpertStore {
       const Req& r = reqs[i];
       const LayerInfo& L = layers[r.layer];
       const uint64_t off = L.off + (uint64_t)r.expert * L.rec;
-      if (af_.start(id, r.dst, (uint32_t)L.rec, off)) {
+      if (af_.start(id, r.dst, (uint32_t)L.rec, off, true)) {
         bytes_read += L.rec;
         if (af_.finish(id)) {
           g_expert_reads_done.fetch_add(1, std::memory_order_relaxed);
@@ -766,18 +772,18 @@ struct ExpertStore {
   }
 #endif
 
-  void read_ssd(const std::vector<Req>& reqs, Slot* slots, DemandStats* demand, int pread_qd) {
+  void read_ssd(const std::vector<Req>& reqs, Slot* slots, DemandStats* demand, int pread_qd, bool reusable) {
     if (reqs.empty()) return;
     using Clock = std::chrono::steady_clock;
     const auto t0 = demand ? Clock::now() : Clock::time_point{};
 #ifdef __linux__
     const bool parallel = pread_qd > 1 && slots == slots_ && reqs.size() > 1;
     if (parallel) read_pread(reqs, (size_t)pread_qd);
-    else read_file_slots(reqs, slots);
+    else read_file_slots(reqs, slots, reusable);
 #else
     (void)pread_qd;
     const bool parallel = false;
-    read_file_slots(reqs, slots);
+    read_file_slots(reqs, slots, reusable);
 #endif
     reads += reqs.size();
     if (demand) {
@@ -794,7 +800,7 @@ struct ExpertStore {
     }
   }
 
-  void read_file_slots(const std::vector<Req>& reqs, Slot* slots) {
+  void read_file_slots(const std::vector<Req>& reqs, Slot* slots, bool reusable) {
     size_t next = 0, done = 0;
     int busy = 0;
     auto issue = [&](int s) {
@@ -802,7 +808,7 @@ struct ExpertStore {
       const LayerInfo& L = layers[r.layer];
       const uint64_t o = L.off + (uint64_t)r.expert * L.rec;
       Slot& sl = slots[s];
-      if (!af_.start(sl.id, r.dst, (uint32_t)L.rec, o))
+      if (!af_.start(sl.id, r.dst, (uint32_t)L.rec, o, reusable))
         throw std::runtime_error("expert read failed (" + std::to_string(af_.error(sl.id)) + ")");
       sl.busy = true;
       ++busy;

@@ -1390,7 +1390,7 @@ struct XCache {
           if (pre[miss[j]] >= 0) copies.push_back({pre[miss[j]], slot[j], -1}), pre[miss[j]] = -2;
       if (!reqs.empty()) {
         const auto t0 = std::chrono::steady_clock::now();
-        st.read(reqs, 0, false, !comp(), demand, pread_qd);  // (complement mode: the SSD's reads stay out of the tier)
+        st.read(reqs, 0, false, !comp(), demand, pread_qd, !prompt);  // (complement mode: the SSD's reads stay out of the tier)
         read_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
       }
       for (auto& c : copies) {
