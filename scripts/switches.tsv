@@ -82,6 +82,7 @@ ARC_FIT_PARTS	memory and the memory plan	no	docs	stays hidden: test / log / prof
 ARC_FN_AB32	a model's own path: Flash Next	yes	docs	registry row
 ARC_FN_HCBF16	a model's own path: Flash Next	yes	docs	registry row
 ARC_FN_KV16	a model's own path: Flash Next	yes	docs	stays hidden: test / log / profile
+ARC_FN_PLE_EXACT	a model's own path: Flash Next	yes	none	stays hidden: test / log / profile
 ARC_FN_PRECISE	a model's own path: Flash Next	yes	user,userdoc,test	stays: a user option
 ARC_FN_Q2	a model's own path: Flash Next	yes	docs	retire
 ARC_FN_RT32	a model's own path: Flash Next	yes	docs	registry row

@@ -912,9 +912,10 @@
           L.hc_up[b] = load_hc_up(hp_ + "_up.weight");
         }
         if (il == hp.ple_layer) {
-          // (precise mode: the file's BF16 rows, exact, for hc_gemm_f32 on f32 inputs; else Q8_0 for the int8 GEMMs)
-          L.ple_key = fn_precise() ? load_exact(p + "ple_key.weight") : load_w(p + "ple_key.weight");
-          L.ple_value = fn_precise() ? load_exact(p + "ple_value.weight") : load_w(p + "ple_value.weight");
+          const char* ple_exact = getenv("ARC_FN_PLE_EXACT");
+          const bool exact = fn_precise() || (hp.qwen4 && ple_exact && atoi(ple_exact) != 0);
+          L.ple_key = exact ? load_exact(p + "ple_key.weight") : load_w(p + "ple_key.weight");
+          L.ple_value = exact ? load_exact(p + "ple_value.weight") : load_w(p + "ple_value.weight");
           L.ple_nk = load_f32(p + "ple_norm_key.weight");
           L.ple_nq = load_f32(p + "ple_norm_query.weight");
           L.ple_nc = load_f32(p + "ple_norm_conv.weight");
