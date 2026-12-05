@@ -1093,7 +1093,7 @@ struct XCache {
         const size_t b1 = std::min(todo.size(), b0 + R);
         reqs.clear();
         for (size_t j = b0; j < b1; ++j) reqs.push_back({X, todo[j].first, base + (j - b0) * stage_rec});
-        st.read(reqs, 1, false, false);  // (no new tier records on this thread: reserved above)
+        st.read(reqs, 1, false, false, nullptr, ExpertStore::pread_qd());  // (no new tier records on this thread: reserved above; ARC_XPREAD_QD: two lanes on the SSD)
         for (size_t j = b0; j < b1; ++j) {
           ZE_CHECK(zeCommandListAppendMemoryCopy(cc, todo[j].second, reqs[j - b0].src, rec, nullptr, 0, nullptr));
           // (complement mode: copied from the tier, so it leaves the tier at join(), once this list has run)

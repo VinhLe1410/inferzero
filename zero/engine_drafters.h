@@ -893,7 +893,7 @@
     {
       struct PreadScope { int& qd; ~PreadScope() { qd = 0; } } pread_scope{xverify_pread_qd_};
       if (xc_ && mtp_block_ && !dfl_used_ && !copy_used_ && T <= 8)
-        xverify_pread_qd_ = ExpertStore::verification_pread_qd();
+        xverify_pread_qd_ = ExpertStore::pread_qd();
       for (auto& L : layers_) run_layer(L, T, 16);
     }
     fail_point();

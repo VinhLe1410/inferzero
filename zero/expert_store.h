@@ -254,13 +254,14 @@ struct ExpertStore {
 
   ~ExpertStore() {
 #ifdef __linux__
-    if (!pread_workers_.empty()) {
+    for (PreadPool& pool : pread_pools_) {
+      if (pool.workers.empty()) continue;
       {
-        std::lock_guard<std::mutex> lock(pread_mu_);
-        pread_stop_ = true;
+        std::lock_guard<std::mutex> lock(pool.mu);
+        pool.stop = true;
       }
-      pread_work_.notify_all();
-      for (auto& worker : pread_workers_) worker.join();
+      pool.work.notify_all();
+      for (auto& worker : pool.workers) worker.join();
     }
 #endif
     af_.close();
@@ -595,7 +596,7 @@ struct ExpertStore {
     uint64_t records = 0, bytes = 0, batches = 0, multi_batches = 0, parallel_batches = 0;
     double ms = 0, multi_ms = 0;
   };
-  static int verification_pread_qd() {
+  static int pread_qd() {
 #ifdef __linux__
     static const int qd = [] {
       const char* value = getenv("ARC_XPREAD_QD");
@@ -612,7 +613,7 @@ struct ExpertStore {
             int pread_qd = 0) {
     Slot* slots = slots_ + (set ? kQD : 0);
     if (!ram_rec_) {
-      read_ssd(reqs, slots, demand, pread_qd);
+      read_ssd(reqs, slots, set, demand, pread_qd);
       for (Req& r : reqs) r.src = r.dst;
       return;
     }
@@ -640,7 +641,7 @@ struct ExpertStore {
       at.push_back(i);
     }
     try {
-      read_ssd(todo, slots, demand, pread_qd);
+      read_ssd(todo, slots, set, demand, pread_qd);
     } catch (...) {
       for (const Req& t : todo) {  // (records not read: their reserved slots free again, the memory stays unused)
         std::atomic<char*>& slot = ram_rec_[(size_t)t.layer * n_expert + t.expert];
@@ -700,19 +701,23 @@ struct ExpertStore {
   std::vector<size_t> ram_at_[2];
 
 #ifdef __linux__
-  std::vector<std::thread> pread_workers_;
-  std::mutex pread_mu_;
-  std::condition_variable pread_work_, pread_done_;
-  const std::vector<Req>* pread_batch_ = nullptr;
-  size_t pread_epoch_ = 0, pread_pending_ = 0;
-  std::atomic<size_t> pread_next_{0};
-  unsigned long pread_errors_[4] = {};
-  bool pread_stop_ = false;
+  // One pool per read slot set: set 0 is the caller's thread (ensure), set 1 the expert cache's prefetch thread, and
+  // the two may read at once (a deep prefetch while a layer-major prompt's next chunk ensures).
+  struct PreadPool {
+    std::vector<std::thread> workers;
+    std::mutex mu;
+    std::condition_variable work, done;
+    const std::vector<Req>* batch = nullptr;
+    size_t epoch = 0, pending = 0;
+    std::atomic<size_t> next{0};
+    unsigned long errors[4] = {};
+    bool stop = false;
+  } pread_pools_[2];
 
-  unsigned long pread_lane(const std::vector<Req>& reqs, size_t lane) {
-    const int id = slots_[lane].id;
+  unsigned long pread_lane(PreadPool& pool, const std::vector<Req>& reqs, size_t lane, int base) {
+    const int id = slots_[base + lane].id;
     for (;;) {
-      const size_t i = pread_next_.fetch_add(1, std::memory_order_relaxed);
+      const size_t i = pool.next.fetch_add(1, std::memory_order_relaxed);
       if (i >= reqs.size()) return 0;
       const Req& r = reqs[i];
       const LayerInfo& L = layers[r.layer];
@@ -724,58 +729,61 @@ struct ExpertStore {
           continue;
         }
       }
-      pread_next_.store(reqs.size(), std::memory_order_relaxed);
+      pool.next.store(reqs.size(), std::memory_order_relaxed);
       return af_.error(id);
     }
   }
 
-  // The caller owns slot 0. Each persistent worker owns one other slot until the batch drains.
-  void read_pread(const std::vector<Req>& reqs, size_t qd) {
-    while (pread_workers_.size() < qd - 1) {
-      const size_t lane = pread_workers_.size() + 1;
-      pread_workers_.emplace_back([this, lane] {
-        std::unique_lock<std::mutex> lock(pread_mu_);
+  // The caller owns slot 0 of the set. Each persistent worker owns one other slot until the batch drains.
+  void read_pread(const std::vector<Req>& reqs, size_t qd, int set) {
+    const int base = set ? kQD : 0;
+    PreadPool& pool = pread_pools_[set ? 1 : 0];
+    while (pool.workers.size() < qd - 1) {
+      const size_t lane = pool.workers.size() + 1;
+      pool.workers.emplace_back([this, &pool, lane, base] {
+        std::unique_lock<std::mutex> lock(pool.mu);
         size_t seen = 0;
         for (;;) {
-          pread_work_.wait(lock, [&] { return pread_stop_ || pread_epoch_ != seen; });
-          if (pread_stop_) return;
-          seen = pread_epoch_;
-          const auto& batch = *pread_batch_;
+          pool.work.wait(lock, [&] { return pool.stop || pool.epoch != seen; });
+          if (pool.stop) return;
+          seen = pool.epoch;
+          const auto& batch = *pool.batch;
           lock.unlock();
-          pread_errors_[lane] = pread_lane(batch, lane);
+          pool.errors[lane] = pread_lane(pool, batch, lane, base);
           lock.lock();
-          if (--pread_pending_ == 0) pread_done_.notify_one();
+          if (--pool.pending == 0) pool.done.notify_one();
         }
       });
     }
     {
-      std::lock_guard<std::mutex> lock(pread_mu_);
-      pread_batch_ = &reqs;
-      pread_next_.store(0, std::memory_order_relaxed);
-      pread_pending_ = pread_workers_.size();
-      ++pread_epoch_;
+      std::lock_guard<std::mutex> lock(pool.mu);
+      pool.batch = &reqs;
+      pool.next.store(0, std::memory_order_relaxed);
+      pool.pending = pool.workers.size();
+      ++pool.epoch;
     }
-    pread_work_.notify_all();
-    pread_errors_[0] = pread_lane(reqs, 0);
-    std::unique_lock<std::mutex> lock(pread_mu_);
-    pread_done_.wait(lock, [&] { return pread_pending_ == 0; });
-    pread_batch_ = nullptr;
+    pool.work.notify_all();
+    pool.errors[0] = pread_lane(pool, reqs, 0, base);
+    std::unique_lock<std::mutex> lock(pool.mu);
+    pool.done.wait(lock, [&] { return pool.pending == 0; });
+    pool.batch = nullptr;
     for (size_t lane = 0; lane < qd; ++lane)
-      if (pread_errors_[lane])
-        throw std::runtime_error("expert parallel read failed (" + std::to_string(pread_errors_[lane]) + ")");
+      if (pool.errors[lane])
+        throw std::runtime_error("expert parallel read failed (" + std::to_string(pool.errors[lane]) + ")");
   }
 #endif
 
-  void read_ssd(const std::vector<Req>& reqs, Slot* slots, DemandStats* demand, int pread_qd) {
+  void read_ssd(const std::vector<Req>& reqs, Slot* slots, int set, DemandStats* demand, int pread_qd) {
     if (reqs.empty()) return;
     using Clock = std::chrono::steady_clock;
     const auto t0 = demand ? Clock::now() : Clock::time_point{};
 #ifdef __linux__
-    const bool parallel = pread_qd > 1 && slots == slots_ && reqs.size() > 1;
-    if (parallel) read_pread(reqs, (size_t)pread_qd);
+    const bool parallel = pread_qd > 1 && reqs.size() > 1;
+    if (parallel) read_pread(reqs, (size_t)pread_qd, set);
     else read_file_slots(reqs, slots);
 #else
     (void)pread_qd;
+    (void)set;
     const bool parallel = false;
     read_file_slots(reqs, slots);
 #endif
