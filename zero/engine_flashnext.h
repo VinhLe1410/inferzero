@@ -311,8 +311,7 @@
     ple_prev_[0] = tk(rows - 1);
     ple_prev_[1] = rows >= 2 ? tk(rows - 2) : spec_prev_[0];
     const int32_t v[2] = {ple_prev_[0] + 1, ple_prev_[1] + 1};
-    CL_CHECK(clEnqueueWriteBuffer(cl_.queue, layers_[hp.ple_layer].conv_state, CL_TRUE, ple_tok_off(), 8, v, 0, nullptr,
-                                  nullptr));
+    write_nowait(nw_ple_st_, layers_[hp.ple_layer].conv_state, ple_tok_off(), v, sizeof(v));
     ple_known_ = true;  // (the pair rolled back is the host's own)
   }
   // the mean of the residual streams of rows 0 .. T into hco_ (the DFlash2 features of Flash Next)
