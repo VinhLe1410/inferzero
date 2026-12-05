@@ -200,6 +200,9 @@ class AsyncFile {
   AsyncFile(const AsyncFile&) = delete;
   AsyncFile& operator=(const AsyncFile&) = delete;
   ~AsyncFile() { close(); }
+#ifdef __linux__
+  int direct_fd() const { return direct_ ? fd_ : -1; }
+#endif
   // 0: open with `slots` slots; 1: the file cannot be opened; 2: the slots' events cannot be made
   // buffered: reads go through the OS file cache (no FILE_FLAG_NO_BUFFERING, no O_DIRECT), so records read once may
   // be found in RAM later: ARC_XBUF in zero/expert_store.h, for machines whose RAM can hold the whole file. The

@@ -31,6 +31,10 @@
 #include <mutex>
 #include <string>
 #include <vector>
+#ifdef __linux__
+#include <linux/aio_abi.h>
+#include <sys/syscall.h>
+#endif
 
 // ---- a stop (SIGTERM: docker compose stop, a pod deleted; SIGINT: Ctrl+C) while an expert file or a package is
 // written: the work stops between batches, its .tmp files are removed, and the signal then does what it did before
@@ -709,6 +713,68 @@ struct ExpertStore {
   unsigned long pread_errors_[4] = {};
   bool pread_stop_ = false;
 
+  struct ReadQueue {
+    aio_context_t ctx = 0;
+    void* bounce = nullptr;
+    size_t stride = 0;
+    bool need_bounce = false;
+    void drain() {
+      if (ctx) syscall(SYS_io_destroy, ctx);
+      ctx = 0;
+    }
+    ~ReadQueue() { drain(); free(bounce); }
+  } queues_[2];
+
+  void read_aio(const std::vector<Req>& reqs, Slot* slots) {
+    auto& q = queues_[slots == slots_ ? 0 : 1];
+    if (!q.ctx) {
+      if (syscall(SYS_io_setup, kQD, &q.ctx) < 0) throw std::runtime_error("expert io_setup: " + std::to_string(errno));
+      LOG_INF("expert native AIO: %d slots for %s reads\n", kQD, slots == slots_ ? "demand" : "prefetch");
+    }
+    for (size_t at = 0; at < reqs.size();) {
+      int n = (int)std::min<size_t>(kQD, reqs.size() - at);
+      iocb cb[kQD] = {}; iocb* batch[kQD];
+      if (q.need_bounce && !q.bounce) {
+        for (auto& l : layers) q.stride = std::max<size_t>(q.stride, l.rec);
+        if (posix_memalign(&q.bounce, 4096, kQD * q.stride)) throw std::bad_alloc();
+        LOG_INF("expert native AIO: aligned staging after EFAULT\n");
+      }
+      for (int j = 0; j < n; ++j) {
+        auto& r = reqs[at + j]; auto& l = layers[r.layer];
+        cb[j].aio_data = j;
+        cb[j].aio_lio_opcode = IOCB_CMD_PREAD;
+        cb[j].aio_fildes = af_.direct_fd();
+        cb[j].aio_buf = (uintptr_t)(q.need_bounce ? (char*)q.bounce + j*q.stride : r.dst);
+        cb[j].aio_nbytes = l.rec;
+        cb[j].aio_offset = l.off + r.expert*l.rec;
+        batch[j] = &cb[j];
+      }
+      long sent;
+      do sent = syscall(SYS_io_submit, q.ctx, n, batch); while (sent < 0 && errno == EINTR);
+      if (sent < 0 && errno == EFAULT && !q.need_bounce) { q.need_bounce = true; continue; }
+      if (sent <= 0) throw std::runtime_error("expert io_submit: " + std::to_string(errno));
+      bool fault = false, bad = false;
+      for (int got = 0; got < sent;) {
+        io_event ev[kQD];
+        const long k = syscall(SYS_io_getevents, q.ctx, 1, sent - got, ev, nullptr);
+        if (k < 0 && errno == EINTR) continue;
+        if (k <= 0) { q.drain(); throw std::runtime_error("expert io_getevents failed"); }
+        for (int i = 0; i < k; ++i) {
+          const auto j = ev[i].data;
+          if (ev[i].res == -EFAULT && !q.need_bounce) { fault = true; continue; }
+          if (ev[i].res < 0 || (uint64_t)ev[i].res != cb[j].aio_nbytes) { bad = true; continue; }
+          if (q.need_bounce) memcpy(reqs[at + j].dst, (char*)q.bounce + j*q.stride, cb[j].aio_nbytes);
+        }
+        got += (int)k;
+      }
+      if (bad) throw std::runtime_error("expert AIO short or failed read");
+      if (fault) { q.need_bounce = true; continue; }
+      for (int j = 0; j < sent; ++j) bytes_read += cb[j].aio_nbytes;
+      g_expert_reads_done.fetch_add(sent, std::memory_order_relaxed);
+      at += sent;
+    }
+  }
+
   unsigned long pread_lane(const std::vector<Req>& reqs, size_t lane) {
     const int id = slots_[lane].id;
     for (;;) {
@@ -771,8 +837,11 @@ struct ExpertStore {
     using Clock = std::chrono::steady_clock;
     const auto t0 = demand ? Clock::now() : Clock::time_point{};
 #ifdef __linux__
-    const bool parallel = pread_qd > 1 && slots == slots_ && reqs.size() > 1;
-    if (parallel) read_pread(reqs, (size_t)pread_qd);
+    static const bool aio = getenv("ARC_XAIO") && atoi(getenv("ARC_XAIO")) == 1;
+    const bool native = aio && af_.direct_fd() >= 0 && reqs.size() > 1;
+    const bool parallel = native || (pread_qd > 1 && slots == slots_ && reqs.size() > 1);
+    if (native) read_aio(reqs, slots);
+    else if (parallel) read_pread(reqs, (size_t)pread_qd);
     else read_file_slots(reqs, slots);
 #else
     (void)pread_qd;
