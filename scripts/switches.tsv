@@ -104,6 +104,7 @@ ARC_GEMM_CG	the prompt GEMMs	yes	sweep,kind	catalog + tuner
 ARC_GEMM_DEFS	the prompt GEMMs	yes	docs	stays hidden: test / log / profile
 ARC_GEMM_GRF	the prompt GEMMs	yes	sweep,kind	catalog + tuner
 ARC_GEMM_PLAN	logs, profiles and the KL tools	no	test	stays hidden: test / log / profile
+ARC_GEMM_QWEN4_PAD	the prompt GEMMs	yes	none	decide: named nowhere
 ARC_GEMM_RG	the prompt GEMMs	yes	sweep,kind	catalog + tuner
 ARC_GEMM_SHARED	the prompt GEMMs	yes	test	retire at Phase 4 (the shared layer's gate, design 6.0a point 2)
 ARC_GEMM_SPLIT	the prompt GEMMs	yes	sweep,kind,userdoc	catalog + tuner

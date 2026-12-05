@@ -1006,6 +1006,16 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
   void rp_miss_stop() const {
     if (xc_ && !xc_->all_in_ok && !rp_forced()) zrt::rp_end();
   }
+  int prompt_mp(int T) const {
+    if (T < 128) return (T + 15) / 16 * 16;
+    static const bool trial = getenv("ARC_GEMM_QWEN4_PAD") && atoi(getenv("ARC_GEMM_QWEN4_PAD")) == 1;
+    if (trial && hp.qwen4 && gemm_kind() == gemm::Kind::Xe2LPG && !tp_on() && pp_first() && pp_last() &&
+        !h8_ && !x16_ && !p140_ && !npu_ && !dfl_ && !media_base_ && gemm_extra().empty()) {
+      const int tm = gemm_tm();
+      return (T + tm - 1) / tm * tm;
+    }
+    return std::min((T + 127) / 128 * 128, max_chunk);
+  }
   const std::vector<float>& forward(const int* tokens, int n) {
     deferred_ = false;  // (engine_compact.h: this call's head, if deferred, sets it again)
     TP_MIRROR(forward(tokens, n), TpMirror::kLogits, 0);
@@ -1043,8 +1053,7 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
     for (int c0 = 0; c0 < n; c0 += step) {
       if (c0 > 0 && cancelled()) throw Cancelled();  // between chunks the state is complete
       const int T = std::min(step, n - c0);
-      // pad to a multiple of 128 tokens so GEMM work-groups always get 8 token tiles (rows beyond T are zero)
-      const int Mp = T >= 128 ? std::min((T + 127) / 128 * 128, max_chunk) : (T + 15) / 16 * 16;
+      const int Mp = prompt_mp(T);
       // (ARC_REPLAY, zero/replay.h: a generated token's step goes to the GPU as lists recorded once per segment shape
       //  and replayed; the step's code runs unchanged, its launches noted. Every model, replay_family)
       //  (QSA (Qwen4, Flash Next, the QSA 27B): a step that completes a block of a layer's ratio launches qsa_pool too,
@@ -1097,10 +1106,7 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
     // (any exception, not only a cancel: x_ is the engine's own buffer again, not a chunk's view)
     struct XBack { cl_mem& p; cl_mem s; ~XBack() { p = s; } } x_back{x_, x_saved};
     auto chunk_T = [&](int c) { return std::min(max_chunk, n - c * max_chunk); };
-    auto chunk_Mp = [&](int c) {
-      const int T = chunk_T(c);
-      return T >= 128 ? std::min((T + 127) / 128 * 128, max_chunk) : (T + 15) / 16 * 16;
-    };
+    auto chunk_Mp = [&](int c) { return prompt_mp(chunk_T(c)); };
     if (cancel) {
       if (cancelled()) throw Cancelled();  // (between segments)
       keep_block();
