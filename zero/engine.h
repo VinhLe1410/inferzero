@@ -943,6 +943,8 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
   }
 
   // Feeds tokens at the current position; returns the logits for the last token.
+  // logits = false: an intermediate prompt feed, no output head (the MTP hidden state head() leaves is still updated);
+  // the result is empty, and the caller does not read logits_.
   // ---- a layer split's stage (opt.pp_begin / pp_end, zero/mgpu/engine_pp.h): a stage after the first takes each
   // chunk's rows from pp_in_ (the stage before's, row t of the call at t * hce floats) instead of the embedding, and a
   // stage before the last writes its rows to pp_out_ instead of running the head (forward then returns no logits).
@@ -1006,9 +1008,9 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
   void rp_miss_stop() const {
     if (xc_ && !xc_->all_in_ok && !rp_forced()) zrt::rp_end();
   }
-  const std::vector<float>& forward(const int* tokens, int n) {
+  const std::vector<float>& forward(const int* tokens, int n, bool logits = true) {
     deferred_ = false;  // (engine_compact.h: this call's head, if deferred, sets it again)
-    TP_MIRROR(forward(tokens, n), TpMirror::kLogits, 0);
+    TP_MIRROR(forward(tokens, n, logits), logits ? TpMirror::kLogits : TpMirror::kNone, 0);
     if (!pp_last()) pp_out_->assign((size_t)n * hp.hce(), 0.0f);  // (a stage before the last: its rows, not logits)
     if (pos + n > ctx) throw std::runtime_error("context overflow");
     if (has_mtp) flush_mtp_pending();
@@ -1024,7 +1026,7 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
       for (int s0 = 0; s0 < n; s0 += lm_seg_) {
         prog_base_ = s0;
         pp_base_ = s0;  // (a layer split's stage: this segment's first row of pp_in_ / pp_out_)
-        const auto& l = forward_layer_major(tokens + s0, std::min(lm_seg_, n - s0));
+        const auto& l = forward_layer_major(tokens + s0, std::min(lm_seg_, n - s0), logits && s0 + lm_seg_ >= n);
         if (s0 + lm_seg_ >= n) {
           prog_base_ = prog_total_ = pp_base_ = 0;
           return l;
@@ -1069,7 +1071,7 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
         continue;
       }
       if (mtp_block_) mtp_prefill(tokens + c0, T, Mp, pos - T);
-      if (c0 + T >= n) head(T);
+      if (c0 + T >= n) head(T, logits);
       if (profile) collect_profile();
     }
     if (!pp_last()) {
@@ -1077,17 +1079,21 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
       collect_profile();
       return none;
     }
-    if (!skip_logits_read())  // (engine_compact.h: the caller compacts the row on the GPU instead)
+    if (logits && !skip_logits_read())  // (engine_compact.h: the caller compacts the row on the GPU instead)
       CL_CHECK(clEnqueueReadBuffer(cl_.queue, logits_, CL_TRUE, 0, (size_t)n_logits() * 4, logits_host_.data(), 0,
                                    nullptr, nullptr));
     collect_profile();
+    if (!logits) {
+      static const std::vector<float> none;  // (an intermediate feed: its head did not run)
+      return none;
+    }
     return host_rows(logits_host_);
   }
 
   // Prompt processing with just-in-time weights: every chunk goes through a layer before the next layer starts,
   // so each matrix is decoded once per prompt instead of once per chunk. The residual stream of all chunks lives
   // in x_all_ (x_ points at the current chunk's view).
-  const std::vector<float>& forward_layer_major(const int* tokens, int n) {
+  const std::vector<float>& forward_layer_major(const int* tokens, int n, bool logits = true) {
     deferred_ = false;
     ring_guard(n);  // (each layer writes the whole span: see forward)
     const int pos0 = pos, nch = (n + max_chunk - 1) / max_chunk;
@@ -1178,16 +1184,20 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
     x_ = x_views_[nch - 1];
     cur_T_ = chunk_T(nch - 1);
     x_rows_ = cur_T_;
-    if (hp.ds41) ds_lm_end(nch - 1, chunk_Mp(nch - 1));  // (the head reads the last chunk's FFN mix)
-    head(cur_T_);
+    if (logits && hp.ds41) ds_lm_end(nch - 1, chunk_Mp(nch - 1));  // (the head reads the last chunk's FFN mix)
+    head(cur_T_, logits);
     // leave the last chunk in x_ as the chunk-by-chunk path does (logits_at() reads its rows)
     CL_CHECK(clEnqueueCopyBuffer(cl_.queue, x_, x_saved, 0, 0, (size_t)chunk_Mp(nch - 1) * hp.hce() * 4, 0, nullptr,
                                  nullptr));
     x_ = x_saved;
-    if (!skip_logits_read())
+    if (logits && !skip_logits_read())
       CL_CHECK(clEnqueueReadBuffer(cl_.queue, logits_, CL_TRUE, 0, (size_t)n_logits() * 4, logits_host_.data(), 0,
                                    nullptr, nullptr));
     collect_profile();
+    if (!logits) {
+      static const std::vector<float> none;  // (an intermediate feed: its head did not run)
+      return none;
+    }
     return host_rows(logits_host_);
   }
 
@@ -2248,14 +2258,16 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
   // Final norm of rows [r0, r0 + n) of x_ (per-32 layout, as the GEMVs expect; the f32 rows are also written to
   // `hout` when given), then the lm_head: logits_ row i belongs to x_ row r0 + i.
   // (hw: another head than lm_head_, the drafts' reduced one (ARC_MTP_VOCAB, engine_drafters.h); its N logits a row)
-  void head_rows(int r0, int n, cl_mem normw, cl_mem hout, const GpuWeight* hw = nullptr) {
+  void head_rows(int r0, int n, cl_mem normw, cl_mem hout, const GpuWeight* hw = nullptr, bool logits = true) {
     const GpuWeight& H = hw ? *hw : lm_head_;
     const int nl = hw ? hw->N : n_logits();
     const int saved = cur_T_;
     cur_T_ = n;
     if (hp.ds41) {  // DeepSeek-V4.1: the streams collapsed with the last FFN site's pre, then the output norm
-      ds_collapse(ds_mixF_, 0, normw, r0, n, 16);
-      linear(hw ? "lm_head_draft" : "lm_head", H, 16, logits_, nl, 0, 0, true);
+      if (logits) {
+        ds_collapse(ds_mixF_, 0, normw, r0, n, 16);
+        linear(hw ? "lm_head_draft" : "lm_head", H, 16, logits_, nl, 0, 0, true);
+      }
       cur_T_ = saved;
       return;
     }
@@ -2265,8 +2277,14 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
         const size_t W4 = (size_t)hp.hce() * 4;
         CL_CHECK(clEnqueueCopyBuffer(cl_.queue, x_, hout, (size_t)r0 * W4, 0, (size_t)n * W4, 0, nullptr, nullptr));
       }
-      hc_mix(out_hc_norm_, out_hc_down_, out_hc_up_, n, 16, 1, r0);
-      linear(hw ? "lm_head_draft" : "lm_head", H, 16, logits_, nl, 0, 0, true);
+      if (logits) {
+        hc_mix(out_hc_norm_, out_hc_down_, out_hc_up_, n, 16, 1, r0);
+        linear(hw ? "lm_head_draft" : "lm_head", H, 16, logits_, nl, 0, 0, true);
+      }
+      cur_T_ = saved;
+      return;
+    }
+    if (!logits && !hout) {  // (an intermediate feed: neither logits nor the drafters' hidden state)
       cur_T_ = saved;
       return;
     }
@@ -2278,11 +2296,13 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
     //  sums written, and the f32 rows to hout when asked)
     launch_bytes((uint64_t)n * E * 4 + (uint64_t)E * 4 + (uint64_t)n * (E + E / 32 * 4 + E / 16 * 2 + (hout ? (uint64_t)E * 4 : 0)));
     run("rmsnorm_quant", k_rmsnorm_, 2, gws, lws);
-    linear(hw ? "lm_head_draft" : "lm_head", H, 16, logits_, nl, 0, 0, true);
-    if (hp.inkling) ink_mask_logits(n, nl);  // (the head's rows past the vocabulary)
+    if (logits) {
+      linear(hw ? "lm_head_draft" : "lm_head", H, 16, logits_, nl, 0, 0, true);
+      if (hp.inkling) ink_mask_logits(n, nl);  // (the head's rows past the vocabulary)
+    }
     cur_T_ = saved;
   }
-  void head(int T) { head_rows(T - 1, 1, out_norm_, has_mtp ? hlast_ : nullptr); }
+  void head(int T, bool logits = true) { head_rows(T - 1, 1, out_norm_, has_mtp ? hlast_ : nullptr, nullptr, logits); }
 
 #include "engine_drafters.h"  // (Speculative decoding)
 #include "gemm_check.h"  // (tools/gemm_check.cpp: today's GEMM forms against CPU references at random sizes)

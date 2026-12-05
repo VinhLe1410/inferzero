@@ -410,8 +410,9 @@
       take_turns(lock, my_slot);
       eng_.cancel = client_gone;
     };
-    // runs P[done, upto); false when cancelled (cached_ then matches the engine again)
-    auto feed_tokens = [&](size_t upto) {
+    // runs P[done, upto); false when cancelled (cached_ then matches the engine again). want_logits: the last call of
+    // the feed runs the output head (only the prompt's end needs its logits)
+    auto feed_tokens = [&](size_t upto, bool want_logits) {
       try {
         if (!eng_.w8_resident && upto > done) {
           // just-in-time weights: one call, so the engine runs the prompt layer by layer (each matrix decoded once);
@@ -421,7 +422,7 @@
             prompt_turn();
             const size_t base = done, to = std::min(upto, done + piece);
             eng_.progress = [&](int d, int) { report(base + d); };
-            logits = eng_.forward(P.data() + done, (int)(to - done));
+            logits = eng_.forward(P.data() + done, (int)(to - done), want_logits && to == upto);
             eng_.progress = nullptr;
             cached_.insert(cached_.end(), P.begin() + done, P.begin() + to);
             done = to;
@@ -433,7 +434,7 @@
           if (client_gone()) return false;
           prompt_turn();
           const size_t n = std::min<size_t>(upto - done, eng_.max_chunk);
-          logits = eng_.forward(P.data() + done, (int)n);
+          logits = eng_.forward(P.data() + done, (int)n, want_logits && done + n == upto);
           cached_.insert(cached_.end(), P.begin() + done, P.begin() + done + n);
           done += n;
           report(done);
@@ -487,11 +488,11 @@
         }
       }
     }
-    auto feed = [&](size_t upto) {
+    auto feed = [&](size_t upto, bool want_logits) {
       if (inline_media && done < upto) {
         eng_.set_media(P.data(), P.size(), &media_rows, &media_pos);
         struct Clear { Engine& e; ~Clear() { e.clear_media(); } } clear{eng_};
-        const bool ok = feed_tokens(upto);
+        const bool ok = feed_tokens(upto, want_logits);
         eng_.rope_shift = shift_at(done);
         return ok;
       }
@@ -500,8 +501,8 @@
         for (const auto& s2 : spans)
           if (s2.start + s2.n > done && s2.start < upto) { sp = &s2; break; }
         eng_.rope_shift = shift_at(done);
-        if (!sp) return feed_tokens(upto);
-        if (done < sp->start && !feed_tokens(sp->start)) return false;
+        if (!sp) return feed_tokens(upto, want_logits);
+        if (done < sp->start && !feed_tokens(sp->start, false)) return false;  // (text before media: not the feed's end)
         if (client_gone()) return false;
         const int width = (int)(sp->embd->size() / sp->n);
         for (int o = 0; o < sp->n;) {
@@ -517,7 +518,8 @@
               rp[3 * i + 2] = t + r % sp->gw;
             }
           }
-          logits = eng_.forward_embd(sp->embd->data() + (size_t)o * width, k, !sp->causal, sp->start + o + k >= P.size(),
+          logits = eng_.forward_embd(sp->embd->data() + (size_t)o * width, k, !sp->causal,
+                                     want_logits && sp->start + o + k >= P.size(),
                                      rp.empty() ? nullptr : rp.data());
           o += k;
         }
@@ -535,20 +537,20 @@
       LOG_INF("[%s] ARC_SHORT_PASS=1: %s\n", id.c_str(), one_pass ? "one prompt feed" : "usual prompt feeds");
     bool ok = true;  // the prompt was processed up to where the stage aimed
     if (!one_pass && sys_cut > done && sys_cut < gen_cut) {
-      ok = feed(sys_cut);
+      ok = feed(sys_cut, false);
       if (ok && !rings_) eng_.snapshot_host();  // (ring models resume anywhere in their cache: rewind())
       if (ok) save_prefix(P, sys_cut, folder);
     }
     if (!one_pass && ok && !client_gone() && turn_cut > done && turn_cut < gen_cut) {
-      ok = feed(turn_cut);
+      ok = feed(turn_cut, false);
       if (ok) eng_.snapshot(2);
     }
     if (!one_pass && ok && !client_gone() && gen_cut > done && gen_cut < P.size()) {
-      ok = feed(gen_cut);
+      ok = feed(gen_cut, false);
       if (ok) eng_.snapshot(0);
       if (ok && turn_cut == gen_cut) eng_.snapshot(2);
     }
-    if (ok && !client_gone()) ok = feed(P.size());
+    if (ok && !client_gone()) ok = feed(P.size(), true);
     if (ok && done == P.size()) eng_.snapshot(1);
     eng_.cancel = nullptr;  // (generation: see Engine::cancel)
     last_gen_cut_ = (int)gen_cut;
