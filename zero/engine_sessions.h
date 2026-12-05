@@ -90,7 +90,7 @@
         }
       for (auto& v : hsnap_.S) ok = ok && get(f, v.data(), v.size());
       if (has_mtp) {
-        hsnap_.h.resize((size_t)hp.n_embd * 4);
+        hsnap_.h.resize(mtp_hw() * 4);
         ok = ok && get(f, hsnap_.h.data(), hsnap_.h.size());
       }
     }
@@ -352,9 +352,11 @@
             if (n > first) v.push_back({b, base * unit, (size_t)(n - first) * unit});
           }
     }
-    if (hp.n_qsa && !br.empty())  // QSA pooled keys of the blocks below the saved positions (the KV blocks' range)
-      for (auto& L : layers_)
-        if (L.pk) v.push_back({L.pk, 0, (size_t)std::min(qsa_blocks(ctx), br[0].second * 16 / L.qr) * hp.qsa_dim * 4});
+    if (hp.n_qsa)
+      for (size_t i = 0; i < kl.size(); ++i) {
+        const Layer& L = *kl[i].L;
+        if (L.pk) v.push_back({L.pk, 0, (size_t)std::min(qsa_blocks(ctx), br[i].second * 16 / L.qr) * hp.qsa_dim * 4});
+      }
     for (auto& L : layers_)
       if (hp.recurrent(L.il)) {
         v.push_back({L.S, 0, state_bytes()});
@@ -367,7 +369,7 @@
         v.push_back({sn.S[k], 0, state_bytes()});
         v.push_back({sn.conv[k], 0, conv_bytes()});
       }
-      if (has_mtp) v.push_back({sn.h, 0, (size_t)hp.n_embd * 4});
+      if (has_mtp) v.push_back({sn.h, 0, mtp_hw() * 4});
     }
     if (has_mtp) v.push_back({hlast_, 0, mtp_hw() * 4});
     return v;
@@ -384,8 +386,10 @@
     return v;
   }
   // (a saved state loads only into the same layout: ring caches (swa_rings), the 4-bit V copy, the two-pass mode's float K / V rows)
-  int state_flags() const { return (hp.swa_rings ? 1 : 0) | (frows_ ? 4 | 8 : 0) | (q2_ && !q2mm_ ? 16 : 0) | (g4_att8_ ? 32 : 0) | (hp.gemma && kf16_ ? 64 : 0); }  // (2: the removed
-  //  --v4; 8: int8 copies of the drafter's layers only; 16: Gemma's matmuls in one pass, E2B / E4B)
+  int state_flags() const {
+    return (hp.swa_rings ? 1 : 0) | (frows_ ? 4 | 8 : 0) | (q2_ && !q2mm_ ? 16 : 0) | (g4_att8_ ? 32 : 0) |
+           (hp.gemma && kf16_ ? 64 : 0) | (mtp_.pk ? 128 : 0) | (has_mtp && mtp_hw() != (size_t)hp.n_embd ? 256 : 0);
+  }  // (2: the removed --v4; 8: int8 copies of the drafter's layers only; 16: Gemma's matmuls in one pass, E2B / E4B)
   // header and device ranges of save_state()
   void save_layout(int keep_from, std::vector<int32_t>& hdr, std::vector<Seg>& segs, bool host_snapshot = true) {
     const auto kl = kv_layers();
