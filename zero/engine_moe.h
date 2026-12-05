@@ -198,9 +198,9 @@
                               !tp_on() && opt.pp_size == 1 && !q2f && !q2g && !ex.use_gemm_gu &&
                               ex.gu == gemm::Route::ExpertSmall && ex.dn == gemm::Route::ExpertSmall &&
                               n <= slots_ && (1 + 3 * (size_t)n) * sizeof(int) <= mtiles_->size &&
-                              (size_t)n * sizeof(int) <= minv_->size && xc_->pf_wait_[L.il % 2] != L.il && !xc_->comp();
+                              (size_t)n * sizeof(int) <= mids_->size && xc_->pf_wait_[L.il % 2] != L.il && !xc_->comp();
     cl_mem tiles = mtiles_;
-    std::vector<int> tl, route_slots;
+    std::vector<int> tl;
     // (a batched step of 2 Flash Next slots split the same way: the same tok/s, 2026-10-27: not kept)
     // (multi-GPU: off. With experts missing, a split model's logits changed from run to run with it (35B over 2 GPUs,
     //  ARC_TP_SIM, 2 GiB caches: up to 1.1 apart from step 7 on), never without it or with ARC_XVERIFY's syncs; the
@@ -268,22 +268,21 @@
         const zrt::Why why("MoE routing read");  // (ARC_LAUNCH_STATS: its wait by cause)
         const size_t nb = tl.size() * sizeof(int);
         if (verify_split) {
-          // The inverse slot map keeps the cache's token-major order in the same wait as the tile read.
-          route_slots.resize(n);
-          const size_t ib = route_slots.size() * sizeof(int);
+          stream_ids_.resize(n);
+          const size_t ib = stream_ids_.size() * sizeof(int);
           const std::lock_guard<std::mutex> lock(zrt::D().stage_mu);
           char* h = zrt::staging(nb + ib);
           try {
             auto list = zrt::imm();
             ZE_CHECK(zeCommandListAppendMemoryCopy(list, h, mtiles_->ptr, nb, nullptr, 0, nullptr));
-            ZE_CHECK(zeCommandListAppendMemoryCopy(list, h + nb, minv_->ptr, ib, nullptr, 0, nullptr));
+            ZE_CHECK(zeCommandListAppendMemoryCopy(list, h + nb, mids_->ptr, ib, nullptr, 0, nullptr));
             zrt::sync();
           } catch (...) {
             try { zrt::sync(); } catch (...) {}
             throw;
           }
           memcpy(tl.data(), h, nb);
-          memcpy(route_slots.data(), h + nb, ib);
+          memcpy(stream_ids_.data(), h + nb, ib);
         } else {
           CL_CHECK(clEnqueueReadBuffer(cl_.queue, mtiles_, CL_TRUE, 0, nb, tl.data(), 0, nullptr, nullptr));
         }
@@ -382,7 +381,7 @@
         for (int t = 0; t < (*v)[0]; ++t) ids.push_back((*v)[1 + 3 * t]);
       if (!ids.empty()) xc_->ensure(L.il, ids.data(), ids.size(), false, false);
     } else if (xc_ && !skip_x) {
-      stream_layer(L, T, ex.use_gemm_gu, tl, split_route_ms, route_slots);
+      stream_layer(L, T, ex.use_gemm_gu, tl, split_route_ms, verify_split);
     }
     // ---- (2026-11-19, issue #56) a split token's missed experts read their table from the GPU. Their entries are
     //      written by the host in ensure() just after the cached experts' kernels read that same row of host memory;
