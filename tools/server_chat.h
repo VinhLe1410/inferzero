@@ -699,6 +699,10 @@
     int n_drafts = 0, n_accepted = 0;
     // (per drafter for the log: [0] the MTP block / Gemma drafter, [1] DFlash2; steps, drafts, accepted)
     int dr_steps[2] = {0, 0}, dr_drafts[2] = {0, 0}, dr_acc[2] = {0, 0}, dr_cur = 0;
+    // (one request's MTP split, as runz prints it: the steps run alone; a batched pass's verify time is shared)
+    int mtp_passes = 0;
+    double mtp_draft_ms = 0, mtp_verify_ms = 0, mtp_settle_ms = 0;
+    bool mtp_solo = false;  // (the last pass drafted and ran alone: its settle belongs to this request's split)
     size_t call_from = std::string::npos;  // where the open tool call's text starts (after <|tool_call>)
     int n_tool_tok = 0, n_tool_fixed = 0;   // tokens drawn inside tool calls; of them, a refused first choice
     int n_batched = 0;  // (--slots: steps run in one pass with other requests')
@@ -890,7 +894,9 @@
           cached_.push_back(t);
         }
         if (!draft_ok || acc == drafts.size()) {  // verification resolved
+          const auto s0 = clk::now();
           eng_.verify_done((int)acc);
+          if (mtp_solo) mtp_settle_ms += ms_since(s0);
           drafts.clear();
         }
       }
@@ -972,7 +978,14 @@
         dr_cur = st.dflash ? 1 : 0;
         ++dr_steps[dr_cur];
         dr_drafts[dr_cur] += (int)drafts.size();
+        if (!st.batched) {
+          ++mtp_passes;
+          mtp_draft_ms += st.draft_ms;
+          mtp_verify_ms += st.verify_ms;
+        }
+        mtp_solo = !st.batched;
       } else if (crows.empty()) {
+        mtp_solo = false;
         logits = std::move(st.rows);
       }
     }
@@ -985,7 +998,11 @@
       else
         LOG_DBG("[%s] logits: sparse %ld / full %ld%s\n", id.c_str(), n_sparse, n_fullrow, why.c_str());
     }
-    if (!drafts.empty()) eng_.verify_done((int)acc);  // the loop ended before all drafts were decided
+    if (!drafts.empty()) {  // the loop ended before all drafts were decided
+      const auto s0 = clk::now();
+      eng_.verify_done((int)acc);
+      if (mtp_solo) mtp_settle_ms += ms_since(s0);
+    }
     const double gen_ms = ms_since(t_gen);
     if (finish == "cancelled") {
       zlog::eprintf("[%s] cancelled by the client after %zu generated tokens (%.1f s) | prompt %zu tok (cached %zu) %.1f s\n",
@@ -1053,6 +1070,9 @@
     if (n_batched) zlog::eprintf(" | %d steps batched with other slots", n_batched);
     const double ttft_s = std::chrono::duration<double>(t_gen - t_req).count();
     zlog::eprintf(" | first token %.2f s | context %zu of %d | slot %d\n", ttft_s, P.size() + gen.size(), eng_.ctx, my_slot);
+    if (mtp_passes)  // (the MTP split at this context, as runz prints it after a prompt)
+      LOG_DBG("[%s] MTP time: drafting %.1f ms, verification %.1f ms (%.1f ms a pass), verify_done %.1f ms\n", id.c_str(),
+              mtp_draft_ms, mtp_verify_ms, mtp_verify_ms / mtp_passes, mtp_settle_ms);
     try {  // (/metrics, tools/server_metrics.h; never a reason the answer fails)
       zmet::Done d;
       d.model = model_id_, d.finish = finish;
@@ -1096,6 +1116,12 @@
     if (n_drafts) {
       timings.set("draft_n", n_drafts);
       timings.set("draft_n_accepted", n_accepted);
+    }
+    if (mtp_passes) {
+      timings.set("mtp_passes", mtp_passes);
+      timings.set("mtp_draft_ms", mtp_draft_ms);
+      timings.set("mtp_verify_ms", mtp_verify_ms);
+      timings.set("mtp_verify_done_ms", mtp_settle_ms);
     }
     {
       std::lock_guard<std::mutex> lk(stats_mu_);

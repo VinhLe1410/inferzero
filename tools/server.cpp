@@ -728,6 +728,7 @@ class Server {
     float dmax = 64.0f;
     uint32_t need = 0;
     std::vector<Engine::CompactRow> crows;
+    double draft_ms = 0, verify_ms = 0;  // (a step run alone; the request's MTP split, server_chat.h)
   };
   std::vector<GenStep*> gen_wait_;  // steps waiting for another request to run them
   int gen_active_ = 0;              // requests in their generation loop
@@ -777,10 +778,14 @@ class Server {
       g.crows.clear();
       struct Undefer { Engine& e; ~Undefer() { e.defer_logits = false; } } undefer{eng_};
       if (g.max_drafts > 0) {
+        const auto d0 = clk::now();
         g.drafts = eng_.mtp_draft(g.tok, g.max_drafts, hist(g.slot));
+        g.draft_ms = ms_since(d0);
         g.dflash = eng_.last_draft_dflash();
         eng_.defer_logits = g.compact;
+        const auto v0 = clk::now();
         const auto& lv = eng_.verify(g.tok, g.drafts);
+        g.verify_ms = ms_since(v0);
         eng_.defer_logits = false;
         if (!eng_.compact_pending()) g.rows.assign(lv.begin(), lv.begin() + (1 + g.drafts.size()) * V);
       } else {
